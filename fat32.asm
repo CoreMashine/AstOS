@@ -71,6 +71,7 @@ extern var_type_out
 
 SECTOR_SIZE equ 512
 SECTORS_PER_CLUSTER equ 8
+root_cluster equ 2
 
 section .data
 	size dd 0
@@ -344,7 +345,7 @@ info: ; структура каталога
 dir_to_adress:
     pushad
     mov esi, eax
-    mov edi, [root_cluster]     ; начинаем с корня
+    mov edi, root_cluster     ; с корня
     
 .next:
     cmp byte [esi], '/'
@@ -362,7 +363,7 @@ dir_to_adress:
     mov edi, edx
     mov ecx, 11
     mov al, ' '
-    rep stosb                   ; заполняем пробелами
+    rep stosb                   ; заполнить пробелами
     pop ecx 
     pop edi
     mov edi, edx
@@ -388,7 +389,7 @@ dir_to_adress:
     
 .ext:
     inc ebx
-    mov edi, edx + 8
+    lea edi, [edx + 8]
     xor ecx, ecx
     
 .copy_ext:
@@ -408,7 +409,7 @@ dir_to_adress:
     
 .done_name:
     push esi
-    call find_in_dir            ; ищем запись в текущем каталоге (edi)
+    call find_in_dir            ; запись в текущем каталоге (edi)
     pop esi
     test eax, eax
     jz .not_found
@@ -416,12 +417,13 @@ dir_to_adress:
     je .found_last
     cmp byte [esi], '/'
     jne .not_found
-    test byte [eax + 11], 0x10  ; проверяем атрибут каталога
+    test byte [eax + 11], 0x10  ; атрибут каталога
     jz .not_found
     movzx ecx, word [eax + 20]  ; cluster_high
     shl ecx, 16
     movzx ebx, word [eax + 26]  ; cluster_low
-    or edi, ecx
+	or ecx, ebx
+	mov edi, ecx
     add esp, 12
     inc esi
     jmp .next

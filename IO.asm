@@ -295,7 +295,7 @@ output:
         jmp .loop               ; Следующий символ
 
 	.new_line:
-		; Вычисляем смещение от начала видеопамяти
+		; смещение от начала видеопамяти
 		mov eax, edi
 		sub eax, VIDEO_MEM      ; eax = смещение в байтах
 		xor edx, edx
