@@ -27,13 +27,13 @@ extern buffer_name_dir
 
 global var_type_out
 global keyboad_input
-global read_point ; указатель на читаемый
-global rename_point ; указатель на переименовываемый
-global new_name ; новое имя
-global copy_point ; на копируемый
-global paste_point ; на место вставки
-global delete_point ; на удаляемый
-global now_point ; указатель
+global read_point    ; указатель на читаемый
+global rename_point  ; указатель на переименовываемый
+global new_name      ; новое имя
+global copy_point    ; на копируемый
+global paste_point   ; на место вставки
+global delete_point  ; на удаляемый
+global now_point     ; указатель
 global cluster_high
 global cluster_low
 
@@ -44,6 +44,8 @@ global ext
 global rig
 global oper_directory_1 ; директория операции 1
 global oper_directory_2 ; директория операции 2
+
+global read_sector_lba48
 
 global get_mem_simple
 
@@ -153,11 +155,11 @@ kernel:
     jz .not_print_scancode
 
     ; ecx – индекс от 1 до 48 (как в scancode_to_ascii)
-    movzx eax, byte [scancode_to_ascii + ecx]   ; получаем ASCII-код
+    movzx eax, byte [scancode_to_ascii + ecx]   ; ASCII-код
     ; выводим символ напрямую
     call print_char
 
-    ; сохраняем символ в буфер ввода
+    ; символ в буфер ввода
     movzx ebx, byte [len_buffer]
     mov [buffer_input + ebx], al
     inc byte [len_buffer]
@@ -665,7 +667,7 @@ kernel:
     jmp .read_next
 
 .term_end:
-    ; конец строки — записываем ноль в буфер
+    ; конец строки — ноль в буфер
     mov al, 0
     stosb
     inc ecx
@@ -765,7 +767,7 @@ kernel:
 	mov rig, 0
 	ret
 	
-.read_sector_lba48:
+read_sector_lba48:
 	pusha
 	mov dx, 0x1F7
 	jmp .wait_ready
@@ -781,8 +783,10 @@ kernel:
 	mov al, 0xE0 ; 1110 0000: LBA=1, мастер=0, бит 4=1
 	out dx, al
 	
-	mov al, 1 ;1 сектор
 	mov dx, 0x1F2
+	xor al, al
+	out dx, al
+	mov al, 1 ;1 сектор
 	out dx, al
 	
     mov eax, [cluster_low]  ; младшие 32 бита
@@ -948,7 +952,7 @@ check_usb:
     test byte [drive_params + 0x12], 1
     jz .not_usb
 
-    ; Исключаем флоппи (DL < 0x80)
+    ; исключение флоппи (DL < 0x80)
     cmp dl, 0x80
     jb .not_usb
 
