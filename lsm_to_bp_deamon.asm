@@ -15,7 +15,49 @@ section .data
 
 section .text
 	
+init_deamon:
+	mov flags, 0b00010000
+	ret
+	
 deamon:
+	; проверки
+	or flags, 0x01
+	push al
+	mov al, [flags]
+	and al, 0x08
+	cmp al, 0
+	je .done
+
+	mov al, [flags]
+	and al, 0x04
+	cmp al, 0
+	je .done
+	
+	mov al, [flags]
+	and al, 0x20
+	cmp al, 0
+	je .done
+	
+	pop al
+	
+	; демон
+	call take_adress_lsm
+	mov eax, edi
+	cmp eax, 0
+	je .done_all_good
+	
+	call lsm_to_bp_one
+	
+	xor flags, 0x01
+	ret
+
+.done:
+	xor flags, 0x01
+	ret
+
+.done_all_good:
+	xor flags, 0x04
+	xor flags, 0x01
 	ret
 	
 lsm_to_bp_one: ; перевод одной записи из лсм в б+. eax указатель на структуру lsm
@@ -41,4 +83,4 @@ lsm_to_bp_one: ; перевод одной записи из лсм в б+. eax 
 	ret
 
 ; ключ б+ дерева - имя из lsm
-; 
+

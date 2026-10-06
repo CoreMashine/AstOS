@@ -30,17 +30,18 @@ struc bpt_internal_node
 	.children:  resd BPT_CHILDREN   ; 4 + 8*BPT_M  дети [0 .. n_keys]
 endstruc
 
-NODE_HDR equ 32
-BPT_LEAF_SIZE equ 92
-BPT_INTERNAL_SIZE equ 92
-CLUSTER_SIZE equ 4096
+NODE_HDR             equ 32
+BPT_LEAF_SIZE        equ 4096
+BPT_INTERNAL_SIZE    equ 4096
+CLUSTER_SIZE         equ 4096
 FIRST_CLUSTER_OFFSET equ 0x1000
 
 ; максимальное число ключей в одном узле
-BPT_M equ 7
-BPT_CHILDREN equ 8
+BPT_M equ 511
+BPT_CHILDREN equ 512
 ; минимум
-BPT_MIN equ 3
+BPT_MIN equ 255
+BPT_N_LVL equ 4
 
 extern name
 extern ext
@@ -53,7 +54,7 @@ global buffer_ext_deamon
 
 section .data
     current_id dd 1 ;текущий id lsm
-    id_parent dd 1 ;id родителя лсм                 ; -1 - нет (корневой)
+    id_parent dd 1  ;id родителя лсм                 ; -1 - нет (корневой)
     
     id_find dq 1   ; id который надо найти б+
     id_find_2 dq 1 ; 2 id конца 
@@ -70,6 +71,10 @@ section .data
     tmp_name    dd 0
     tmp_id      dd 0
     tmp_ptr     dd 0
+    
+    copy_src     dd 0
+	copy_dst_dir dd 0
+	copy_new     dd 0
 
 section .bss
     heap_start         resb 65536   ; пул памяти
@@ -407,6 +412,7 @@ bpt_insert:
     mov eax, [tmp_key_low]
     cmp eax, [esi + bpt_internal_node.keys + ecx*8]      ; младшие 32 бита
     jb .go_child
+    
 .next_child:
     inc ecx
     jmp .search_child
@@ -467,6 +473,7 @@ bpt_leaf_insert:
     mov eax, [ebx + bpt_leaf_node.keys + esi*8 - 8]      ; младшие 32 бита
     cmp eax, [tmp_key_low]
     jb .place
+    
 .shift_key:
     ; сдвиг ключа (8 байт)
     mov eax, [ebx + bpt_leaf_node.keys + esi*8 - 8 + 4]
@@ -618,7 +625,7 @@ bpt_internal_insert:
     ret
 
 
-delete_bp:
+delete_bp: eax - указатель на родителя
     push edx
     push ecx
     
@@ -635,6 +642,7 @@ delete_bp:
     mov edi, [eax + bpt_internal_node.keys + ecx*8]      ; младшие 32 бита
     cmp edi, [tmp_key_low]
     je .found_del
+    
 .next_del:
     inc ecx
     jmp .find_del
@@ -658,30 +666,196 @@ delete_bp:
 
 .done_del:
     dec byte [eax + bpt_internal_node.n_keys]
-    pop ecx
-    pop edx
-    ret
 
 .not_found_del:
     pop ecx
     pop edx
     ret
-    
-delete_leaf_node: ; TODO
-	ret
 
 go_bp:
+    ; поиск id_find в B+ дереве, корень — bpt_root
+    ; возврат: edx = индекс ключа, если найден
+    ;          edx = BPT_N_LVL, если не найден
+    mov eax, [bpt_root]
+    test eax, eax
+    jz .empty
+    mov edx, BPT_N_LVL
+    call go_cycle
     ret
 
+.empty:
+    mov edx, BPT_N_LVL
+    ret
+
+
+; eax = узел, edx = сколько уровней осталось -> edx = индекс ключа, если найден, edx = 0, если не найден
+go_cycle:
+    push ebx
+    push esi
+    push edi
+    push ebp
+
+    mov ebp, eax        ; ebp = текущий узел
+    mov esi, edx        ; esi = остаток уровней
+
+    movzx edi, byte [ebp + bpt_internal_node.n_keys]
+    xor ebx, ebx        ; индекс ключа/ребёнка
+
+    cmp byte [ebp + bpt_leaf_node.is_leaf], 1
+    je .leaf
+
+.find_child:
+    cmp ebx, edi
+    jge .go_last_child
+
+    mov eax, [ebp + bpt_internal_node.keys + ebx*8 + 4]
+    cmp eax, dword [id_find + 4]
+    jb .next_child
+    ja .go_child
+
+    mov eax, [ebp + bpt_internal_node.keys + ebx*8]
+    cmp eax, dword [id_find]
+    jbe .next_child
+
+.go_child:
+    mov eax, [ebp + bpt_internal_node.children + ebx*4]
+    mov edx, esi
+    dec edx
+    call go_cycle
+    jmp .done
+
+.next_child:
+    inc ebx
+    jmp .find_child
+
+.go_last_child:
+    ; все ключи <= id_find
+    mov eax, [ebp + bpt_internal_node.children + edi*4]
+    mov edx, esi
+    dec edx
+    call go_cycle
+    jmp .done
+
+.leaf:
+    xor ebx, ebx
+    
+.check_loop:
+    cmp ebx, edi
+    jge .not_found
+
+    mov eax, [ebp + bpt_internal_node.keys + ebx*8 + 4]
+    cmp eax, dword [id_find + 4]
+    jne .next_key
+
+    mov eax, [ebp + bpt_internal_node.keys + ebx*8]
+    cmp eax, dword [id_find]
+    je .found
+
+.next_key:
+    inc ebx
+    jmp .check_loop
+
+.found:
+    mov edx, [ebp + bpt_leaf_node.values + ebx*4]
+    jmp .done
+
+.not_found:
+    mov edx, BPT_N_LVL
+
+.done:
+    pop ebp
+    pop edi
+    pop esi
+    pop ebx
+    ret
+    
+; edx - адрес, eax - адрес
+new_record_on_bp:
+    pusha
+
+	lea esi, eax
+	mov edi, buffer_name_deamon
+	mov ecx, 11
+	rep movsb
+    ; Проверка ebx: если ноль, то место ищется, если не ноль - то по адресу ebx идет
+    test ebx, ebx
+    jnz .use_ebx
+
+    test edx, edx
+    jz .fail
+    mov ebx, edx
+
+.use_ebx:
+    ; Ключ = 8 байт из buffer_name_deamon (имя)
+    mov ecx, [buffer_name_deamon]      ; младшие 32 бита
+    mov edx, [buffer_name_deamon + 4]  ; старшие 32 бита
+    ; Значение = указатель ebx
+    mov eax, ebx
+    call bpt_insert
+
+    jmp .done
+
+.fail:
+    mov dword [var_type_out], 46
+    call output
+    mov dword [var_type_out], 0
+
+.done:
+    popa
+    ret
+    
 copy_bp:
+    pusha
+    test eax, eax
+    jz .done
+
+    mov [copy_src],     eax
+    mov [copy_dst_dir], ebx
+
+    call take_adress_lsm
+    test edi, edi
+    jz .done
+    mov [copy_new], edi
+
+    ; 32 байта структуры
+    push esi
+    push edi
+    mov  esi, [copy_src]
+    mov  edi, [copy_new]
+    mov  ecx, NODE_HDR
+    cld
+    rep movsb
+    pop  edi
+    pop  esi
+
+    mov  esi, [copy_new]
+
+    ; новый id
+    mov  eax, [current_id]
+    mov  [esi + memtable_node.id], eax
+    inc  dword [current_id]
+
+    ; новый parent_id, если задан
+    mov  eax, [copy_dst_dir]
+    test eax, eax
+    jz   .keep_parent
+    mov  eax, [eax + memtable_node.id]
+    mov  [esi + memtable_node.parent_id], eax
+    
+.keep_parent:
+    ; новое имя из buffer_name_deamon
+    mov  eax, [buffer_name_deamon]
+    mov  [esi + memtable_node.name], eax
+    mov  eax, [buffer_name_deamon + 4]
+    mov  [esi + memtable_node.name + 4], eax
+
+    ; вставка в B+ (ключ = имя)
+    mov  ecx, [buffer_name_deamon]
+    mov  edx, [buffer_name_deamon + 4]
+    mov  eax, esi
+    call bpt_insert
+
+.done:
+    popa
     ret
-
-insert_bp:
-	ret
-
-split_bp:
-	ret
-
-update_bp:
-	ret
 	
