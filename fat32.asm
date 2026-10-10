@@ -597,29 +597,66 @@ change_perm:
 	ret
 	
 ; read_cluster – читает один кластер в cluster_buffer
-; Вход: ecx – номер кластера; Выход: cluster_buffer заполнен
+; Вход: ecx – номер кластера
+; Выход: cluster_buffer заполнен
 read_cluster:
-	sub ecx, 2
-	imul ecx, SECTOR_PER_CLUSTER
-	add ecx, 0x100000
-	mov esi, ecx
-	mov edi, cluster_buffer
-	mov ecx, 4096
-	cld
-	rep movsb
+    sub ecx, 2
+    imul ecx, SECTOR_PER_CLUSTER
+    add ecx, 0x100000          ; ecx = LBA первого сектора кластера
+
+    mov edi, cluster_buffer
+    mov edx, SECTOR_PER_CLUSTER  ; счётчик секторов
+
+.read_loop:
+    push edx
+    push edi
+    push ecx
+
+    mov [cluster_low], ecx
+    mov dword [cluster_high], 0
+
+    call read_sector_lba48       ; читает 512 байт в ES:DI
+
+    pop ecx
+    pop edi
+    pop edx
+
+    add edi, 512
+    inc ecx
+    dec edx
+    jnz .read_loop
+
     ret
 
-; write_cluster – записывает cluster_buffer в кластер
-; Вход: edx – номер кластера
+; Вход: ecx = номер кластера
+; Выход: cluster_buffer содержит данные для записи
 write_cluster:
-	sub ecx, 2
-	mul ecx, SECTOR_PER_CLUSTER
-	add ecx, 0x100000
-	mov edi, ecx
-	mov esi, cluster_buffer
-	mov ecx, 4096
-	cld
-	rep movsb
+    sub ecx, 2
+    imul ecx, SECTOR_PER_CLUSTER
+    add ecx, 0x100000
+
+    mov edi, cluster_buffer
+    mov edx, SECTOR_PER_CLUSTER
+
+.write_loop:
+    push edx
+    push edi
+    push ecx
+
+    mov [cluster_low], ecx
+    mov dword [cluster_high], 0
+
+    call write_sector_lba48
+
+    pop ecx
+    pop edi
+    pop edx
+
+    add edi, 512
+    inc ecx
+    dec edx
+    jnz .write_loop
+
     ret
     
 read_dir: ; вывод структуры директории
