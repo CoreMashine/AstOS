@@ -24,6 +24,7 @@ extern rename
 extern change_file
 extern dir_to_adress
 extern buffer_name_dir
+extern deamon
 
 global var_type_out
 global keyboad_input
@@ -50,6 +51,18 @@ global read_sector_lba48
 global get_mem_simple
 
 VIDEO_MEM equ 0xB8000
+MOUNT_MAX equ 8 ; максимум подключаемых дисков
+
+mount_entry_size equ 520   ; 1+1+1+1+4+512
+
+struc mount_entry
+    .present    resb 1     ; 1 = запись валидна
+    .drive      resb 1     ; BIOS DL (0x80, 0x81, ...)
+    .fs_type    resb 1     ; FS_FAT32 / FS_TAFAS / ...
+    ._pad       resb 1
+    .part_lba   resd 1     ; LBA начала раздела (0 = весь диск)
+    .super      resb 512   ; кэш суперблока/BPB
+endstruc
 
 section .data
 	var_type_out dd 0
@@ -105,9 +118,15 @@ section .data
     now_directory resb 256
     oper_directory_1 resb 256
     oper_directory_2 resb 256
+    
+    fs_type db 1 ; 0 - fat32; 1 - tafas; 2 - неизвестная
+    
+	active_mount dd 0
 
 section .bss
 	search_guid resb 16
+	fs_superblock resb 512
+	mount_table times MOUNT_MAX * mount_entry_size db 0
 
 section .text
 	call check_usb
@@ -133,6 +152,12 @@ kernel_init:
     call check_usb
     call acpi_init
     
+    call .check_file_system
+    cmp byte [fs_type], 2
+    jne kernel
+    mov dword [var_type_out], 6
+    call output
+    
 kernel:
 	hlt
 	
@@ -142,6 +167,86 @@ kernel:
     
 	jmp kernel
 
+.check_file_system:
+    pusha
+    push ds
+    push es
+    push ds
+    pop es
+
+    mov dword [cluster_low], 0
+    mov dword [cluster_high], 0
+    mov edi, fs_superblock
+    call read_sector_lba48
+
+    ; tafas
+    cmp dword [fs_superblock + 0], 'TAFA'
+    jne .cfs_try_fat32
+    cmp byte  [fs_superblock + 4], 'S'
+    jne .cfs_try_fat32
+    mov byte [fs_type], 1
+    jmp .cfs_done
+
+.cfs_try_fat32:
+    cmp word [fs_superblock + 510], 0xAA55
+    jne .cfs_unknown
+
+    cmp dword [fs_superblock + 0x52], 'FAT3'
+    jne .cfs_unknown
+    cmp dword [fs_superblock + 0x56], '2   '
+    jne .cfs_unknown
+
+    mov byte [fs_type], 0
+    jmp .cfs_done
+
+.cfs_unknown:
+    mov byte [fs_type], 2
+    mov dword [var_type_out], 72
+    call output
+
+.cfs_done:
+    pop es
+    pop ds
+    popa
+    ret
+
+; получить указатель на текущую запись
+.get_active_mount:
+	mov [active_mount], 
+    mov eax, [active_mount]
+    imul eax, mount_entry_size
+    add eax, mount_table
+    ret
+    
+.mount_disk:
+    ; найти свободный слот TODO
+    xor ecx, ecx
+    
+.find:
+    cmp ecx, MOUNT_MAX
+    jge .no_slot
+    mov eax, ecx
+    imul eax, mount_entry_size
+    add eax, mount_table
+    cmp byte [eax + mount_entry.present], 0
+    je .found
+    inc ecx
+    jmp .find
+
+.found:
+    mov [active_mount], ecx        ; индекс слота
+    call .check_file_system
+    call .get_active_mount
+    mov cl, [fs_type]
+    mov [eax + mount_entry.fs_type], cl
+    mov byte [eax + mount_entry.present], 1
+    ret
+
+.no_slot:
+    mov dword [var_type_out], 6
+    call output
+    ret
+	
 .input:
     movzx eax, byte [keyboad_input]
     test al, 0x80
@@ -156,7 +261,7 @@ kernel:
 
     ; ecx – индекс от 1 до 48 (как в scancode_to_ascii)
     movzx eax, byte [scancode_to_ascii + ecx]   ; ASCII-код
-    ; выводим символ напрямую
+    ; вывод символа напрямую
     call print_char
 
     ; символ в буфер ввода
@@ -457,6 +562,7 @@ kernel:
     jmp .unknown_command
 
 .poweroff:
+	call deamon
     cli                     ; запретить прерывания
 
     ; --- PM1a_CNT ---
@@ -833,6 +939,112 @@ read_sector_lba48:
     rep insw
 
     popa
+    ret
+    
+; cluster_low / cluster_high — LBA как в read_sector_lba48
+; esi — адрес буфера для записи
+write_sector_lba48:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+
+    mov dx, 0x1F7
+
+.wait_ready:
+    in al, dx
+    test al, 0x80
+    jnz .wait_ready
+    test al, 0x08        ; DRQ перед командой должен быть 0, не 1
+    jnz .wait_ready
+
+    mov dx, 0x1F6
+    mov al, 0xE0
+    out dx, al
+
+    mov dx, 0x1F2
+    xor al, al
+    out dx, al
+    mov al, 1
+    out dx, al
+
+    ; LBA48 пишется в 0x1F3..0x1F5 дважды: сначала HOB (старшие), потом current (младшие)
+
+    ; HOB
+    mov eax, [cluster_low]
+    shr eax, 24
+    mov dx, 0x1F3
+    out dx, al           ; LBA3 (биты 24-31)
+
+    mov eax, [cluster_high]
+    mov dx, 0x1F4
+    out dx, al           ; LBA4 (биты 32-39)
+
+    shr eax, 8
+    mov dx, 0x1F5
+    out dx, al           ; LBA5 (биты 40-47)
+
+    ; current
+    mov eax, [cluster_low]
+    mov dx, 0x1F3
+    out dx, al           ; LBA0 (биты 0-7)
+    shr eax, 8
+    mov dx, 0x1F4
+    out dx, al           ; LBA1 (биты 8-15)
+    shr eax, 8
+    mov dx, 0x1F5
+    out dx, al           ; LBA2 (биты 16-23)
+
+    mov dx, 0x1F7
+    mov al, 0x34         ; WRITE SECTORS EXT
+    out dx, al
+
+.wait_drq:
+    in al, dx
+    test al, 0x80
+    jnz .wait_drq
+    test al, 0x01        ; ERR
+    jnz .error
+    test al, 0x20        ; DF
+    jnz .error
+    test al, 0x08
+    jz .wait_drq
+
+    mov ecx, 256
+    mov dx, 0x1F0
+    rep outsw
+
+    mov dx, 0x1F7
+    mov al, 0xEA         ; FLUSH CACHE EXT
+    out dx, al
+
+.wait_flush:
+    in al, dx
+    test al, 0x80
+    jnz .wait_flush
+    test al, 0x01
+    jnz .error
+
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    clc
+    ret
+
+.error:
+    mov ah, al
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    add sp, 2
+    stc
     ret
 
 	

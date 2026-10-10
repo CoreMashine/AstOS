@@ -15,19 +15,20 @@ endstruc
 struc bpt_leaf_node
 	.is_leaf:   resb 1              ; 0  флаг: 1 = лист
 	.n_keys:    resb 1              ; 1  текущее число ключей
-	.pad:       resb 2              ; 2  выравнивание, чтобы keys были по смещению 4
-	.keys:      resq BPT_M          ; 4  ключи [0 .. n_keys-1] (8 байт каждый)
-	.values:    resd BPT_M          ; 4 + 8*BPT_M  указатели
-	.next:      resd 1              ; 4 + 8*BPT_M + 4*BPT_M  следующий лист
+	.disk_lba:  resd 1              ; 2  LBA кластера узла на диске
+	.pad:       resb 2              ; 6  выравнивание, чтобы keys были по смещению 8
+	.keys:      resq BPT_M          ; 8  ключи [0 .. n_keys-1] (8 байт каждый)
+	.values:    resd BPT_M          ; 8 + 8*BPT_M  указатели
+	.next:      resd 1              ; 8 + 8*BPT_M + 4*BPT_M  LBA следующего листа
 endstruc
 
-; внутренний узел B+ дерева
 struc bpt_internal_node
 	.is_leaf:   resb 1              ; 0  флаг: 0 = внутренний
 	.n_keys:    resb 1              ; 1  текущее число ключей
-	.pad:       resb 2              ; 2  выравнивание
-	.keys:      resq BPT_M          ; 4  ключи [0 .. n_keys-1] (8 байт каждый)
-	.children:  resd BPT_CHILDREN   ; 4 + 8*BPT_M  дети [0 .. n_keys]
+	.disk_lba:  resd 1              ; 2  LBA кластера узла на диске
+	.pad:       resb 2              ; 6  выравнивание, чтобы keys были по смещению 8
+	.keys:      resq BPT_M          ; 8  ключи [0 .. n_keys-1] (8 байт каждый)
+	.children:  resd BPT_CHILDREN   ; 8 + 8*BPT_M  дети [0 .. n_keys]
 endstruc
 
 NODE_HDR             equ 32
@@ -37,10 +38,10 @@ CLUSTER_SIZE         equ 4096
 FIRST_CLUSTER_OFFSET equ 0x1000
 
 ; максимальное число ключей в одном узле
-BPT_M equ 511
+BPT_M equ 310
 BPT_CHILDREN equ 512
 ; минимум
-BPT_MIN equ 255
+BPT_MIN equ 155
 BPT_N_LVL equ 4
 
 extern name
@@ -81,6 +82,7 @@ section .bss
     bpt_path           resd 16      ; путь от корня к листу
     bpt_depth          resd 1       ; текущая глубина
     buffer_name_deamon resb 8
+    node_buf resb 4096
 
 section .text
 
@@ -175,7 +177,7 @@ memtable_new:
     push edi
     ret
 
-delete_lsm:
+delete_lsm: ; TODO
 	ret
 
 
@@ -186,11 +188,24 @@ delete_lsm:
 
 ; B+
 bpt_alloc_leaf:
-    push ebx
-    mov eax, [heap_pos]
+    ; 1) RAM
+    call pool_alloc
     test eax, eax
-    jnz .have_pos
-    mov eax, heap_start
+    jz .oom
+    mov edi, eax
+
+    ; 2) диск-кластер
+    call alloc_disk_cluster     ; -> eax = LBA
+    test eax, eax
+    jz .oom
+    mov [edi + bpt_leaf_node.disk_lba], eax
+
+    ; 3) обнулить узел и пометить как лист
+    mov byte [edi + bpt_leaf_node.is_leaf], 1
+    mov byte [edi + bpt_leaf_node.n_keys], 0
+    mov dword [edi + bpt_leaf_node.next], 0
+    mov eax, edi
+    ret
     
 .have_pos:
     lea ebx, [eax + BPT_LEAF_SIZE]
@@ -859,3 +874,18 @@ copy_bp:
     popa
     ret
 	
+; eax = LBA узла, ES:EDI = node_buf (уже настроен)
+load_node:
+    mov [cluster_low], eax
+    mov dword [cluster_high], 0
+    mov edi, node_buf
+    call read_sector_lba48
+    ret
+
+; eax = LBA узла
+store_node:
+    mov [cluster_low], eax
+    mov dword [cluster_high], 0
+    mov esi, node_buf
+    call write_sector_lba48
+    ret

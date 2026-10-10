@@ -1,5 +1,6 @@
 extern new_record
 extern buffer_name_deamon
+global deamon
 
 section .data
     buffer_copy_cluster resb 0x640000      ; 10 МБ
