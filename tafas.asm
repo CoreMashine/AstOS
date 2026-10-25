@@ -33,12 +33,12 @@ endstruc
 
 NODE_HDR             equ 32
 BPT_LEAF_SIZE        equ 4096
-BPT_INTERNAL_SIZE    equ 4096
+BPT_INTERNAL_SIZE    equ 4536
 CLUSTER_SIZE         equ 4096
 FIRST_CLUSTER_OFFSET equ 0x1000
 
 ; максимальное число ключей в одном узле
-BPT_M equ 310
+BPT_M equ 255                               ; BPT_M = 2^n-1 либо менять xor esi, BPT_M
 BPT_CHILDREN equ 512
 ; минимум
 BPT_MIN equ 155
@@ -49,6 +49,10 @@ extern ext
 extern output
 extern var_type_out
 extern read_sector_lba48
+extern write_sector_lba48
+extern cluster_low
+extern cluster_high
+
 global BPT_M
 global buffer_name_deamon
 global buffer_ext_deamon
@@ -59,19 +63,21 @@ section .data
     
     id_find dq 1   ; id который надо найти б+
     id_find_2 dq 1 ; 2 id конца 
-    need_key db 8  ; нужный ключ
+    need_key dq 0  ; нужный ключ
     
     heap_pos dd 0
     
     cluster_buffer resb 4096
     
-    bpt_root    dd 0        ; указатель на корень B+ дерева
-    tmp_val     dd 0        ; значение на время вставки
-    tmp_key     dd 0        ; ключ
+    bpt_root     dd 0        ; указатель на корень B+ дерева
+    tmp_val      dd 0        ; значение на время вставки
+    tmp_key      dd 0        ; ключ
     
-    tmp_name    dd 0
-    tmp_id      dd 0
-    tmp_ptr     dd 0
+    tmp_key_low  dd 0
+    tmp_key_high dd 0
+    tmp_id       dd 0
+    tmp_ptr      dd 0
+    tmp_child    dd 0
     
     copy_src     dd 0
 	copy_dst_dir dd 0
@@ -81,7 +87,7 @@ section .bss
     heap_start         resb 65536   ; пул памяти
     bpt_path           resd 16      ; путь от корня к листу
     bpt_depth          resd 1       ; текущая глубина
-    buffer_name_deamon resb 8
+    buffer_name_deamon resb 11
     node_buf resb 4096
 
 section .text
@@ -174,10 +180,14 @@ memtable_new:
 	add edi, FIRST_CLUSTER_OFFSET
 	
     mov eax, [edi + memtable_node.ptr + 4]
-    push edi
+    pop edi
     ret
 
-delete_lsm: ; TODO
+delete_lsm:
+	push edi
+	mov edi, [current_id]
+	mov qword [eax + edi*4], 0
+	pop edi
 	ret
 
 
@@ -187,20 +197,44 @@ delete_lsm: ; TODO
 
 
 ; B+
+
+
+; аллокатор для B+
+; Возвращает указатель в eax или 0 если место кончилось
+pool_alloc_bp:
+    push ebx
+    mov eax, [heap_pos]
+    test eax, eax
+    jnz .have_pos
+    mov eax, heap_start
+    
+.have_pos:
+    lea ebx, [eax + 3732]
+    cmp ebx, heap_start + 65536
+    ja .oom
+    mov [heap_pos], ebx
+    pop ebx
+    ret
+    
+.oom:
+    xor eax, eax
+    pop ebx
+    ret
+    
 bpt_alloc_leaf:
-    ; 1) RAM
-    call pool_alloc
+    ; RAM
+    call pool_alloc_bp
     test eax, eax
     jz .oom
     mov edi, eax
 
-    ; 2) диск-кластер
+    ; диск-кластер
     call alloc_disk_cluster     ; -> eax = LBA
     test eax, eax
     jz .oom
     mov [edi + bpt_leaf_node.disk_lba], eax
 
-    ; 3) обнулить узел и пометить как лист
+    ; обнулить узел и пометить как лист
     mov byte [edi + bpt_leaf_node.is_leaf], 1
     mov byte [edi + bpt_leaf_node.n_keys], 0
     mov dword [edi + bpt_leaf_node.next], 0
@@ -217,7 +251,6 @@ bpt_alloc_leaf:
     
 .oom:
     xor eax, eax
-    pop ebx
     ret
 
 bpt_alloc_internal:
@@ -241,21 +274,33 @@ bpt_alloc_internal:
     ret
 
 range:
-    ; ebx = указатель на лист начала
     movzx ecx, byte [ebx + bpt_leaf_node.n_keys]
     lea esi, [ebx + bpt_leaf_node.keys]
     lea edi, [ebx + bpt_leaf_node.values]
     xor edx, edx
-    
+
 .check:
     cmp edx, ecx
     jae .next_leaf
-    mov eax, [esi + edx*8]         ; ключ (младшие 32 бита)
-    cmp eax, [id_find]
+
+    mov eax, [esi + edx*8 + 4]
+    cmp eax, dword [id_find + 4]
     jb .skip
-    cmp eax, [id_find_2]
+    ja .check_upper
+    mov eax, [esi + edx*8]
+    cmp eax, dword [id_find]
+    jb .skip
+
+.check_upper:
+    mov eax, [esi + edx*8 + 4]
+    cmp eax, dword [id_find_2 + 4]
     ja .done
-    
+    jb .in_range
+    mov eax, [esi + edx*8]
+    cmp eax, dword [id_find_2]
+    ja .done
+
+.in_range:
     push esi
     push edi
     push ecx
@@ -293,7 +338,7 @@ merge_bp: ; ebx - левый, eax - правый, ecx - родитель
     movzx esi, byte [ebx + bpt_leaf_node.n_keys]  ; колво оставшихся
     
 .merge_bp_f:
-    mov dword edi, [ebx + bpt_leaf_node.keys + edx*8]
+    mov edi, dword [ebx + bpt_leaf_node.keys + edx*8]
     
     push esi
     xor esi, BPT_M ; esi = BPT_M - esi
@@ -317,29 +362,37 @@ open_bp:
     push edi
     push edx
     push esi
-    movzx esi, byte [ebx + bpt_leaf_node.n_keys]  ; колво оставшихся
-    
+    movzx esi, byte [ebx + bpt_leaf_node.n_keys]
+
 .open_bp_f:
+    mov eax, [ebx + bpt_leaf_node.keys + edx*8 + 4]
+    cmp eax, dword [need_key + 4]
+    jne .open_next
     mov eax, [ebx + bpt_leaf_node.keys + edx*8]
-    cmp eax, [need_key]
+    cmp eax, dword [need_key]
     je .final
-    
+
+.open_next:
     inc edx
     dec esi
     cmp esi, 0
     jne .open_bp_f
-    
     pop esi
     pop edx
     pop edi
     ret
 
 .final:
-    mov dword cluster_low, [ebx + bpt_leaf_node.keys + edx*8]
-    mov word cluster_high, [ebx + bpt_leaf_node.keys + edx*8 + 4]
-    mov word es, cluster_buffer
-    lea word di, [cluster_buffer + 2]
-    call .read_sector_lba48
+    ; value — это RAM-указатель на memtable_node, LBA лежит в .ptr
+    mov eax, [ebx + bpt_leaf_node.values + edx*4]
+    test eax, eax
+    jz .open_next
+    mov eax, [eax + memtable_node.ptr]   ; LBA кластера файла
+    mov [cluster_low], eax
+    mov dword [cluster_high], 0
+    mov edi, cluster_buffer
+    call read_sector_lba48
+
     pop esi
     pop edx
     pop edi
@@ -361,8 +414,7 @@ new_record:
 
 .use_ebx:
     ; Ключ = 8 байт из buffer_name_deamon (имя)
-    mov ecx, [buffer_name_deamon]      ; младшие 32 бита
-    mov edx, [buffer_name_deamon + 4]  ; старшие 32 бита
+    call make_83_key
     ; Значение = указатель ebx
     mov eax, ebx
     call bpt_insert
@@ -528,31 +580,44 @@ bpt_split_leaf:
     mov byte [edi + bpt_leaf_node.is_leaf], 1
     mov byte [edi + bpt_leaf_node.n_keys], 0
 
-    xor edx, edx
-    
+    ; mid = n_keys / 2
+    movzx ecx, byte [ebx + bpt_leaf_node.n_keys]
+    shr ecx, 1                  ; ecx = mid
+    mov esi, ecx                ; esi = source index, стартует с mid
+    xor edx, edx                ; edx = destination index
+
 .move:
-    ; копирование 8-байтный ключ
-    mov eax, [ebx + bpt_leaf_node.keys + (4 + edx)*8]
+    cmp edx, ecx
+    jae .moved
+    ; копирование 8-байтного ключа: left[mid + edx] -> right[edx]
+    mov eax, [ebx + bpt_leaf_node.keys + esi*8]
     mov [edi + bpt_leaf_node.keys + edx*8], eax
-    mov eax, [ebx + bpt_leaf_node.keys + (4 + edx)*8 + 4]
+    mov eax, [ebx + bpt_leaf_node.keys + esi*8 + 4]
     mov [edi + bpt_leaf_node.keys + edx*8 + 4], eax
-    ; копирование 4-байтное значение
-    mov eax, [ebx + bpt_leaf_node.values + (4 + edx)*4]
+    ; копирование 4-байтного значения
+    mov eax, [ebx + bpt_leaf_node.values + esi*4]
     mov [edi + bpt_leaf_node.values + edx*4], eax
+    inc esi
     inc edx
-    cmp edx, 4
-    jb .move
+    jmp .move
 
-    mov byte [ebx + bpt_leaf_node.n_keys], 4
-    mov byte [edi + bpt_leaf_node.n_keys], 4
+.moved:
+    ; n_keys: left = mid, right = old_n_keys - mid
+    movzx eax, byte [ebx + bpt_leaf_node.n_keys]
+    sub eax, ecx                ; right_count = old_n_keys - mid
+    mov [ebx + bpt_leaf_node.n_keys], cl
+    mov [edi + bpt_leaf_node.n_keys], al
 
+    ; linked list: right.next = left.next; left.next = right
     mov eax, [ebx + bpt_leaf_node.next]
     mov [edi + bpt_leaf_node.next], eax
     mov [ebx + bpt_leaf_node.next], edi
 
-    mov ecx, [edi + bpt_leaf_node.keys]      ; младшие 32 бита первого ключа
-    mov edx, [edi + bpt_leaf_node.keys + 4]  ; старшие 32 бита первого ключа
+    ; separator = первый ключ правого узла
+    mov ecx, [edi + bpt_leaf_node.keys]      ; младшие 32 бита
+    mov edx, [edi + bpt_leaf_node.keys + 4]  ; старшие 32 бита
 
+    ; esi в цикле был забит индексом — восстановить родителя заново
     mov eax, [bpt_depth]
     sub eax, 2
     jb .make_new_root
@@ -640,7 +705,7 @@ bpt_internal_insert:
     ret
 
 
-delete_bp: eax - указатель на родителя
+delete_bp: ; eax - указатель на родителя
     push edx
     push ecx
     
@@ -788,7 +853,7 @@ go_cycle:
 new_record_on_bp:
     pusha
 
-	lea esi, eax
+	mov esi, eax
 	mov edi, buffer_name_deamon
 	mov ecx, 11
 	rep movsb
@@ -802,8 +867,7 @@ new_record_on_bp:
 
 .use_ebx:
     ; Ключ = 8 байт из buffer_name_deamon (имя)
-    mov ecx, [buffer_name_deamon]      ; младшие 32 бита
-    mov edx, [buffer_name_deamon + 4]  ; старшие 32 бита
+    call make_83_key
     ; Значение = указатель ebx
     mov eax, ebx
     call bpt_insert
@@ -874,7 +938,7 @@ copy_bp:
     popa
     ret
 	
-; eax = LBA узла, ES:EDI = node_buf (уже настроен)
+; eax = LBA узла, ES:EDI = node_buf
 load_node:
     mov [cluster_low], eax
     mov dword [cluster_high], 0
@@ -889,3 +953,19 @@ store_node:
     mov esi, node_buf
     call write_sector_lba48
     ret
+    
+alloc_disk_cluster: ; TODO
+	ret
+	
+; Вход:  buffer_name_deamon (11 байт: 8 имени + 3 расширения)
+; Выход: ecx = key_low, edx = key_high
+make_83_key:
+    push eax
+    mov ecx, [buffer_name_deamon]        ; имя[0..3]
+    mov edx, [buffer_name_deamon + 4]    ; имя[4..7]
+    mov eax, [buffer_name_deamon + 8]    ; расш[0..2] + мусор в 4-м байте
+    and eax, 0x00FFFFFF                  ; оставить только 3 байта расширения
+    xor edx, eax                         ; замешать расширение в старший dword
+    pop  eax
+    ret
+    

@@ -25,6 +25,11 @@ extern change_file
 extern dir_to_adress
 extern buffer_name_dir
 extern deamon
+extern read_sector_lba48
+extern write_sector_lba48
+
+extern cluster_high
+extern cluster_low
 
 global var_type_out
 global keyboad_input
@@ -35,10 +40,6 @@ global copy_point    ; на копируемый
 global paste_point   ; на место вставки
 global delete_point  ; на удаляемый
 global now_point     ; указатель
-global cluster_high
-global cluster_low
-
-global start_fat
 
 global name
 global ext
@@ -46,23 +47,23 @@ global rig
 global oper_directory_1 ; директория операции 1
 global oper_directory_2 ; директория операции 2
 
-global read_sector_lba48
-
 global get_mem_simple
 
 VIDEO_MEM equ 0xB8000
 MOUNT_MAX equ 8 ; максимум подключаемых дисков
 
-mount_entry_size equ 520   ; 1+1+1+1+4+512
-
 struc mount_entry
     .present    resb 1     ; 1 = запись валидна
     .drive      resb 1     ; BIOS DL (0x80, 0x81, ...)
     .fs_type    resb 1     ; FS_FAT32 / FS_TAFAS / ...
-    ._pad       resb 1
+    ._pad       resb 1     ; выравнивание
     .part_lba   resd 1     ; LBA начала раздела (0 = весь диск)
+    .mp_len     resb 1     ; длина точки монтирования
+    .mp         resb 63    ; "/", "/mnt/usb0", ...
     .super      resb 512   ; кэш суперблока/BPB
 endstruc
+
+mount_entry_size equ 584
 
 section .data
 	var_type_out dd 0
@@ -83,18 +84,19 @@ section .data
 		
 	open_str    db 'open ',0
 	perm_str    db 'perm ',0
-	path_str    db 'path ',0
-	poweroff_str db 'poweroff ',0
+	path_str    db 'path',0
+	poweroff_str db 'poweroff',0
 	copy_str    db 'copy ',0
-	clear_str   db 'clear ',0
+	clear_str   db 'clear',0
 	new_str     db 'new ',0
 	newdir_str  db 'newdir ',0
 	delete_str  db 'delete ',0
 	go_str      db 'go ',0
-	info_str    db 'info ',0
-	help_str    db 'help ',0
+	info_str    db 'info',0
+	help_str    db 'help',0
 	rename_str  db 'rename ',0
 	move_str    db 'move ',0
+	listdisk_str db 'listdisk',0
 	
     pm1a_port dw 0          ; порт PM1a_CNT
     pm1b_port dw 0          ; порт PM1b_CNT
@@ -107,9 +109,6 @@ section .data
     buffer_size_disk times 30 db 0
     name dq 0
     ext times 3 db 0
-    
-    cluster_high dd 0
-    cluster_low dd 0
     
     multiboot_info dd 1
     
@@ -158,14 +157,6 @@ kernel_init:
     mov dword [var_type_out], 6
     call output
     
-kernel:
-	hlt
-	
-    cmp byte [keyboad_input], 0
-    je kernel
-    call .input
-    
-	jmp kernel
 
 .check_file_system:
     pusha
@@ -209,6 +200,15 @@ kernel:
     pop ds
     popa
     ret
+    
+kernel:
+	hlt
+	
+    cmp byte [keyboad_input], 0
+    je kernel
+    call .input
+    
+	jmp kernel
 
 ; получить указатель на текущую запись
 .get_active_mount:
@@ -615,7 +615,7 @@ kernel:
     
 .path:
 	mov [oper_directory_1], now_directory
-    call give_cluster
+    ret
     
 .copy:
 	mov edx, 2
@@ -625,30 +625,16 @@ kernel:
 	ret
     
 .clear:
-	push ebx
-	push edx
-	push eax
-	mov edx, 26 ;25+1
-	mov eax, 32
-
-.clear_b:
-	dec edx
-	jz .ret_clear
-	mov ebx, 81 ;80+1
-	ret
-
-.clear_line:
-    dec ebx
-    jz .clear_b
-    call print_char
+    push eax
+    push ecx
+    mov edi, VIDEO_MEM
+    mov ecx, 25 * 80
+    mov ax, 0x0720            ; ' ' + WHITE_BLACK (0x07)
+    rep stosw                 ; залить всё
+    mov edi, VIDEO_MEM        ; курсор обратно в начало
+    pop ecx
+    pop eax
     ret
-
-.ret_clear:
-	mov edi, VIDEO_MEM
-	pop eax
-	pop edx
-	pop ebx
-	ret
     
 .new:
 	mov edx, 1
@@ -675,11 +661,48 @@ kernel:
 	ret
     
 .go:
-	mov edx, 1
-	call .take_inp
-	call go
-	call delete
-	ret
+    mov esi, oper_directory_1        ; путь из аргумента
+    call find_mount_for_path
+
+    cmp eax, 0xFFFFFFFF
+    je .go_no_mount                  ; путь не принадлежит ни одному диску
+
+    cmp eax, [active_mount]
+    je .go_same_disk                 ; уже на нём
+
+    mov ecx, eax
+    call set_active_mount            ; переключиться
+    test eax, eax
+    jz .go_no_mount
+
+.go_same_disk:
+    add esi, edx                     ; отрезать префикс mp
+    mov eax, esi
+    call dir_to_adress               ; резолвить остаток от корня активного диска
+
+   test eax, eax
+    jz .go_no_mount
+
+    test byte [eax + DIR_ENTRY.attr], 0x10
+    jz .go_not_dir
+
+    ; сохранить полный путь (с префиксом) в now_directory
+    mov esi, oper_directory_1
+    mov edi, now_directory
+    mov ecx, 256
+    rep movsb
+
+    ret
+    
+.go_not_dir:
+    mov dword [var_type_out], 8     ; "не папка"
+    call output
+    jmp .clear_and_ret
+
+.go_no_mount:
+    mov dword [var_type_out], 83
+    call output
+    jmp .clear_and_ret
     
 .info:
 	mov edx, 1
@@ -716,6 +739,7 @@ kernel:
 	mov byte [keyboad_input], 0
 	mov ebx, 0
 	call .size_disk
+	ret
 
 .unknown_command:
 	mov dword [var_type_out], 6
@@ -732,6 +756,7 @@ kernel:
 	
     call .skip_word
     call .skip_spaces
+    ret
 
 .read_next:
     cmp ecx, ebx
@@ -873,180 +898,9 @@ kernel:
 	mov rig, 0
 	ret
 	
-read_sector_lba48:
-	pusha
-	mov dx, 0x1F7
-	jmp .wait_ready
-
-.wait_ready: ; ожидание готовности контроллера
-	in al, dx
-	test al, 0x80
-	jnz .wait_ready
-	test al, 0x08
-	jnz .wait_ready
-	
-	mov dx, 0x1F6
-	mov al, 0xE0 ; 1110 0000: LBA=1, мастер=0, бит 4=1
-	out dx, al
-	
-	mov dx, 0x1F2
-	xor al, al
-	out dx, al
-	mov al, 1 ;1 сектор
-	out dx, al
-	
-    mov eax, [cluster_low]  ; младшие 32 бита
-    mov ebx, [cluster_high]
-    
-    mov dx, 0x1F3
-    out dx, al ;0
-    mov dx, 0x1F4
-    shr eax, 8
-    out dx, al ;1
-    mov dx, 0x1F5
-    shr eax, 8
-    out dx, al ;2
-    
-    mov eax, [cluster_low]
-    shr eax, 24
-    mov dx, 0x1F3
-    out dx, al
-    
-    ; LBA4 (биты 32-39)
-    mov eax, [cluster_high]
-    mov dx, 0x1F4
-    out dx, al
-
-    ; LBA5 (биты 40-47)
-    mov dx, 0x1F5
-    shr eax, 8
-    out dx, al
-
-    ; READ SECTORS EXT (0x24)
-    mov dx, 0x1F7
-    mov al, 0x24
-    out dx, al
-    
-.wait_drq:
-    in al, dx
-    test al, 0x80
-    jnz .wait_drq
-    test al, 0x08
-    jz .wait_drq
-
-    mov ecx, 256
-    mov dx, 0x1F0
-    rep insw
-
-    popa
-    ret
-    
-; cluster_low / cluster_high — LBA как в read_sector_lba48
-; esi — адрес буфера для записи
-write_sector_lba48:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    push di
-
-    mov dx, 0x1F7
-
-.wait_ready:
-    in al, dx
-    test al, 0x80
-    jnz .wait_ready
-    test al, 0x08        ; DRQ перед командой должен быть 0, не 1
-    jnz .wait_ready
-
-    mov dx, 0x1F6
-    mov al, 0xE0
-    out dx, al
-
-    mov dx, 0x1F2
-    xor al, al
-    out dx, al
-    mov al, 1
-    out dx, al
-
-    ; LBA48 пишется в 0x1F3..0x1F5 дважды: сначала HOB (старшие), потом current (младшие)
-
-    ; HOB
-    mov eax, [cluster_low]
-    shr eax, 24
-    mov dx, 0x1F3
-    out dx, al           ; LBA3 (биты 24-31)
-
-    mov eax, [cluster_high]
-    mov dx, 0x1F4
-    out dx, al           ; LBA4 (биты 32-39)
-
-    shr eax, 8
-    mov dx, 0x1F5
-    out dx, al           ; LBA5 (биты 40-47)
-
-    ; current
-    mov eax, [cluster_low]
-    mov dx, 0x1F3
-    out dx, al           ; LBA0 (биты 0-7)
-    shr eax, 8
-    mov dx, 0x1F4
-    out dx, al           ; LBA1 (биты 8-15)
-    shr eax, 8
-    mov dx, 0x1F5
-    out dx, al           ; LBA2 (биты 16-23)
-
-    mov dx, 0x1F7
-    mov al, 0x34         ; WRITE SECTORS EXT
-    out dx, al
-
-.wait_drq:
-    in al, dx
-    test al, 0x80
-    jnz .wait_drq
-    test al, 0x01        ; ERR
-    jnz .error
-    test al, 0x20        ; DF
-    jnz .error
-    test al, 0x08
-    jz .wait_drq
-
-    mov ecx, 256
-    mov dx, 0x1F0
-    rep outsw
-
-    mov dx, 0x1F7
-    mov al, 0xEA         ; FLUSH CACHE EXT
-    out dx, al
-
-.wait_flush:
-    in al, dx
-    test al, 0x80
-    jnz .wait_flush
-    test al, 0x01
-    jnz .error
-
-    pop di
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    clc
-    ret
-
-.error:
-    mov ah, al
-    pop di
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    add sp, 2
-    stc
-    ret
-
+.deamon_work:
+	call deamon
+	ret
 	
 acpi_init:
     pushad
@@ -1186,7 +1040,7 @@ check_usb:
 
 get_mem_simple:
     test dword [multiboot_info], 1
-    jz .no_info
+    jz .no_info_mem
     
     mov eax, [multiboot_info + 8]
     add eax, 1024
@@ -1195,3 +1049,78 @@ get_mem_simple:
 .no_info_mem:
 	xor eax, eax
 	ret
+	
+; вход:  esi = путь ("/..." , 0-терминатор)
+; выход: eax = индекс слота (0..MOUNT_MAX-1) или 0xFFFFFFFF
+;        edx = длина совпавшего mp (сколько байт пропустить в esi)
+find_mount_for_path:
+    push ebx
+    push ecx
+    push edi
+    push ebp
+
+    mov ebp, 0xFFFFFFFF
+    xor edx, edx
+
+    xor ecx, ecx
+    
+.loop:
+    cmp ecx, MOUNT_MAX
+    jge .done
+
+    mov ebx, ecx
+    imul ebx, mount_entry_size
+    add ebx, mount_table
+
+    cmp byte [ebx + mount_entry.present], 0
+    je .next
+
+    movzx edi, byte [ebx + mount_entry.mp_len]
+    test edi, edi
+    jz .next
+    cmp edi, edx
+    jbe .next
+
+    push ecx
+    push esi
+    lea edi, [ebx + mount_entry.mp]
+    movzx ecx, byte [ebx + mount_entry.mp_len]
+    
+.cmp_loop:
+    mov al, [esi]
+    cmp al, [edi]
+    jne .cmp_fail
+    inc esi
+    inc edi
+    dec ecx
+    jnz .cmp_loop
+
+    mov al, [esi]
+    test al, al
+    jz .prefix_ok
+    cmp al, '/'
+    jne .cmp_fail
+
+.prefix_ok:
+    pop esi
+    pop ecx
+    mov ebp, ecx
+    movzx edx, byte [ebx + mount_entry.mp_len]
+    jmp .next
+
+.cmp_fail:
+    pop esi
+    pop ecx
+
+.next:
+    inc ecx
+    jmp .loop
+
+.done:
+    mov eax, ebp
+    pop ebp
+    pop edi
+    pop ecx
+    pop ebx
+    ret
+    

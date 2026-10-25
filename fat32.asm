@@ -57,9 +57,9 @@ global delete
 global change_file
 global dir_to_adress
 global buffer_name_dir
+global give_cluster
 
 extern name
-extern start_fat
 extern ext
 extern rig
 extern cluster_high
@@ -68,6 +68,9 @@ extern oper_directory_1 ; директория операции 1
 extern oper_directory_2 ; директория операции 2
 extern output
 extern var_type_out
+
+extern write_sector_lba48
+extern read_sector_lba48
 
 SECTOR_SIZE equ 512
 SECTORS_PER_CLUSTER equ 8
@@ -82,25 +85,31 @@ section .data
 	cluster_buffer resb 4096 ; зависит от констант
 	buffer_folder_out db "[FOLDER]", 0
 	buffer_file_out db "[FILE]", 0
+
+section .bss
+	record_b resb 32
 	
 section .text
 read_file: ; oper_directory_1 -> вывод в IO.asm
 	ret
 	
 create_file: ; oper_directory_1 name ->
-	call dir_to_adress
+	call find_free
+	call new_record_fat
 	call change_file
+	call new_r_sector
 	ret
 
 change_file:
-	sub esp, DIR_ENTRY
+	push ebp
+	mov ebp, record_b
 	
 	push esi
 	push edi
 	push ecx
 
 	mov esi, name
-	mov edi, esp
+	mov edi, ebp
 	mov ecx, 8
 	rep movsb ; .name
 
@@ -108,41 +117,45 @@ change_file:
 	mov ecx, 3
 	rep movsb ; .ext
 	
-	mov [esp + DIR_ENTRY.attr], rig
-	mov [esp + DIR_ENTRY.nt_reserved], 0
-    mov [esp + DIR_ENTRY.create_tenths], 0
-    mov word [esp + DIR_ENTRY.create_time], 0
-    mov word [esp + DIR_ENTRY.create_date], 0
-    mov word [esp + DIR_ENTRY.access_date], 0
-    mov word [esp + DIR_ENTRY.mod_time], 0
-    mov word [esp + DIR_ENTRY.mod_date], 0
+	mov [ebp + DIR_ENTRY.attr], rig
+	mov [ebp + DIR_ENTRY.nt_reserved], 0
+    mov [ebp + DIR_ENTRY.create_tenths], 0
+    mov word [ebp + DIR_ENTRY.create_time], 0
+    mov word [ebp + DIR_ENTRY.create_date], 0
+    mov word [ebp + DIR_ENTRY.access_date], 0
+    mov word [ebp + DIR_ENTRY.mod_time], 0
+    mov word [ebp + DIR_ENTRY.mod_date], 0
     mov ax, [cluster_high]
-    mov word [esp + DIR_ENTRY.cluster_high], ax
+    mov word [ebp + DIR_ENTRY.cluster_high], ax
     mov ax, [cluster_low]
-    mov word [esp + DIR_ENTRY.cluster_low], ax
+    mov word [ebp + DIR_ENTRY.cluster_low], ax
     mov eax, [size]
-    mov dword [esp + DIR_ENTRY.file_size], eax
-    
+    mov dword [ebp + DIR_ENTRY.file_size], eax
+	
     pop ecx
 	pop edi
 	pop esi
+	pop ebp
 
 	ret
 
 create_dir: ; oper_directory_1 name ->
-	call dir_to_adress
+	call find_free
+	call new_record_fat
 	call change_dir
+	call new_r_sector
 	ret
 	
 change_dir:
-	sub esp, DIR_ENTRY
+	push ebp
+	mov ebp, record_b
 	
 	push esi
 	push edi
 	push ecx
 
 	mov esi, name
-	mov edi, esp
+	mov edi, ebp
 	mov ecx, 8
 	rep movsb ; .name
 
@@ -150,21 +163,22 @@ change_dir:
 	mov ecx, 3
 	rep movsb ; .ext
 
-	mov [esp + DIR_ENTRY.attr], rig
-	mov [esp + DIR_ENTRY.nt_reserved], 0
-    mov [esp + DIR_ENTRY.create_tenths], 0
-    mov word [esp + DIR_ENTRY.create_time], 0
-    mov word [esp + DIR_ENTRY.create_date], 0
-    mov word [esp + DIR_ENTRY.access_date], 0
-    mov word [esp + DIR_ENTRY.mod_time], 0
-    mov word [esp + DIR_ENTRY.mod_date], 0
-    mov word [esp + DIR_ENTRY.cluster_high], cluster_high
-    mov word [esp + DIR_ENTRY.cluster_low], cluster_low
-    mov word [esp + DIR_ENTRY.file_size], 0
+	mov [ebp + DIR_ENTRY.attr], rig
+	mov [ebp + DIR_ENTRY.nt_reserved], 0
+    mov [ebp + DIR_ENTRY.create_tenths], 0
+    mov word [ebp + DIR_ENTRY.create_time], 0
+    mov word [ebp + DIR_ENTRY.create_date], 0
+    mov word [ebp + DIR_ENTRY.access_date], 0
+    mov word [ebp + DIR_ENTRY.mod_time], 0
+    mov word [ebp + DIR_ENTRY.mod_date], 0
+    mov word [ebp + DIR_ENTRY.cluster_high], cluster_high
+    mov word [ebp + DIR_ENTRY.cluster_low], cluster_low
+    mov dword [ebp + DIR_ENTRY.file_size], 0
     
     pop ecx
     pop edi
     pop esi
+    pop ebp
 	
     ret
 
@@ -200,6 +214,7 @@ copy:
     mov [first_new_cluster], edx
 
     mov ecx, ebx          ; ecx = текущий кластер источника
+    
 .copy_loop:
     ; Чтение исходного кластера в буфер
     push ecx
@@ -211,6 +226,7 @@ copy:
     ; Запись буфера в новый кластер
     push ecx
     push edx
+    mov ecx, edx
     call write_cluster    ; пишет cluster_buffer в кластер, номер в edx
     pop edx
     pop ecx
@@ -284,7 +300,7 @@ delete:
     mov edi, eax
 
     ; зануление аргументов в области данных (один раз)
-    mov [ebx + DIR_ENTRY.name], 0xE5
+    mov byte [ebx + DIR_ENTRY.name], 0xE5
     mov [ebx + DIR_ENTRY.ext], 0
     mov [ebx + DIR_ENTRY.cluster_high], 0
     mov [ebx + DIR_ENTRY.cluster_low], 0
@@ -505,6 +521,7 @@ find_in_dir:
     ret
 	
 give_cluster:
+	mov eax, oper_directory_1
 	call dir_to_adress
 	ret
 
@@ -601,11 +618,11 @@ change_perm:
 ; Выход: cluster_buffer заполнен
 read_cluster:
     sub ecx, 2
-    imul ecx, SECTOR_PER_CLUSTER
+    imul ecx, SECTORS_PER_CLUSTER
     add ecx, 0x100000          ; ecx = LBA первого сектора кластера
 
     mov edi, cluster_buffer
-    mov edx, SECTOR_PER_CLUSTER  ; счётчик секторов
+    mov edx, SECTORS_PER_CLUSTER  ; счётчик секторов
 
 .read_loop:
     push edx
@@ -628,35 +645,36 @@ read_cluster:
 
     ret
 
-; Вход: ecx = номер кластера
-; Выход: cluster_buffer содержит данные для записи
+; Вход: ecx = номер кластера, cluster_buffer содержит данные для записи
+; выход: кластер на диске заполнен
 write_cluster:
-    sub ecx, 2
-    imul ecx, SECTOR_PER_CLUSTER
-    add ecx, 0x100000
-
-    mov edi, cluster_buffer
-    mov edx, SECTOR_PER_CLUSTER
-
-.write_loop:
+    push ebx
     push edx
-    push edi
-    push ecx
+    push esi
 
-    mov [cluster_low], ecx
+    ; LBA = (cluster - 2) * SECTORS_PER_CLUSTER + BASE_LBA
+    mov ebx, ecx
+    sub ebx, 2
+    imul ebx, SECTORS_PER_CLUSTER
+    add ebx, 0x100000
+
+    mov esi, cluster_buffer
+    mov edx, SECTORS_PER_CLUSTER
+
+.loop:
+    mov [cluster_low],  ebx
     mov dword [cluster_high], 0
 
     call write_sector_lba48
 
-    pop ecx
-    pop edi
-    pop edx
-
-    add edi, 512
-    inc ecx
+    add esi, 512
+    inc ebx
     dec edx
-    jnz .write_loop
+    jnz .loop
 
+    pop esi
+    pop edx
+    pop ebx
     ret
     
 read_dir: ; вывод структуры директории
@@ -766,5 +784,61 @@ take_name: ; кластер ebx вывод в buffer_name_out 8.3
 	pop ecx
 	pop edi
 	pop esi
+	ret
+	
+	
+start_fat_read_from_disk: ;TODO
+	ret
+	
+	
+; вход:  start_fat — адрес буфера с фат
+; выход: eax = номер свободного кластера, или 0 если не нашли
+
+find_free:
+    push ecx
+    push edx
+
+    mov ecx, start_fat
+    lea edx, [ecx + 4096]     ; конец таблицы
+    add ecx, 8
+
+.loop:
+    cmp ecx, edx
+    jae .none
+
+    cmp dword [ecx], 0
+    je .found
+
+    add ecx, 4
+    jmp .loop
+
+.found:
+    sub ecx, start_fat
+    shr ecx, 2
+    mov eax, ecx
+    pop edx
+    pop ecx
+    ret
+
+.none:
+    xor eax, eax
+    pop edx
+    pop ecx
+    ret
+    
+; eax - номер свободного кластера
+new_record_fat:
+    sub eax, 2
+    mov ecx, SECTORS_PER_CLUSTER
+    mul ecx
+    add eax, 0x100000
+    adc edx, 0
+
+    mov [cluster_low], eax     ; младшие 32 бита
+    mov [cluster_high], edx    ; старшие 32 бита
+    ret
+    
+new_r_sector: ; record_b -> запись в диск
+	
 	ret
 	
