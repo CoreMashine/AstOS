@@ -2,6 +2,11 @@
 global output
 global input
 global buffer_input
+global read_sector_lba48
+global write_sector_lba48
+global cluster_low
+global cluster_high
+
 extern keyboad_input ;нажатая клавиша
 extern var_type_out
 
@@ -10,6 +15,10 @@ ROW_SIZE equ 160          ; Байт в одной строке (80 символ
 WHITE_BLACK equ 0x07         ; Цвет: белый текст на чёрном фоне
 
 section .data
+
+cluster_high dd 0
+cluster_low dd 0
+    
 ; ====== СИСТЕМНЫЕ СООБЩЕНИЯ ======
 msg_hello db "AstOS. Добро пожаловать. help для помощи.",0 ;1
 msg_help db "open {имя файла} - открыть файл",10,"delete {имя} - удалить",10,"perm {имя файла} {право} - изменить права (na/ro/rw/x/all/rx)",10,"go {путь} - перейти в папку",10,"info - структура активной директории",10,"new {имя файла} - создать файл",10,"rename {имя} {новое имя}",10,"newdir {имя папки} - создать папку",10,"help - справка",10,"path - текущий абсолютный путь",10,"copy {абсолютный путь к файлу} {абсолютный путь перемещения} - копирование",10,"move {абсолютный путь к файлу} {абсолютный путь перемещения} - перенос",10,"clear - отчистка экрана",10,"poweroff - выключение",10,"mount {устройство} {точка монтирования} - подключение диска/другого раздела",10,"df - свободное место на дисках",10,"umount {точка монтирования} - отключение диска",10,"find {имя} - поиск файлов по имени",0 ;2
@@ -277,44 +286,45 @@ section .bss
 section .text
 output:
 	call get_message
-    .loop:
-        lodsb                   ; Загрузка байт из [ESI] в AL, ESI++
-        test al, al             ; Это ноль (конец строки)?
-        jz .done_out            ; Если да — выход
-        
-        cmp al, 10              ; Это перевод строки?
-        je .new_line            ; Если да — на логику перехода вниз
 
-        cmp al, 1               ; Это стирание?
-        je .backspace           ; Если да — на логику стирания
+.loop:
+    lodsb                   ; Загрузка байт из [ESI] в AL, ESI++
+    test al, al             ; Это ноль (конец строки)?
+	jz .done_out            ; Если да — выход
+        
+    cmp al, 10              ; Это перевод строки?
+    je .new_line            ; Если да — на логику перехода вниз
+
+    cmp al, 1               ; Это стирание?
+    je .backspace           ; Если да — на логику стирания
         
         ; --- ПЕЧАТЬ ОБЫЧНОГО СИМВОЛА ---
-        stosb                   ; Запись символ в [EDI], EDI++
-        mov al, WHITE_BLACK     ; Загрузка цвета
-        stosb                   ; Запись цвет в [EDI], EDI++
-        jmp .loop               ; Следующий символ
+    stosb                   ; Запись символ в [EDI], EDI++
+    mov al, WHITE_BLACK     ; Загрузка цвета
+    stosb                   ; Запись цвет в [EDI], EDI++
+    jmp .loop               ; Следующий символ
 
-	.new_line:
+.new_line:
 		; смещение от начала видеопамяти
-		mov eax, edi
-		sub eax, VIDEO_MEM      ; eax = смещение в байтах
-		xor edx, edx
-		mov ecx, ROW_SIZE
-		div ecx                 ; eax = номер строки, edx = смещение внутри строки (edx:eax / ecx)
-		sub edi, edx            ; возврат в начало текущей строки
-		add edi, ROW_SIZE       ; переход на следующую строку
-		jmp .loop
+	mov eax, edi
+	sub eax, VIDEO_MEM      ; eax = смещение в байтах
+	xor edx, edx
+	mov ecx, ROW_SIZE
+	div ecx                 ; eax = номер строки, edx = смещение внутри строки (edx:eax / ecx)
+	sub edi, edx            ; возврат в начало текущей строки
+	add edi, ROW_SIZE       ; переход на следующую строку
+	jmp .loop
 	
-	.backspace:
-		cmp edi, VIDEO_MEM
-		jbe .loop
-		sub edi, 2
-		mov byte [edi], 0x20 ; пробел
-		mov byte [edi+1], WHITE_BLACK
-		jmp .loop
+.backspace:
+	cmp edi, VIDEO_MEM
+	jbe .loop
+	sub edi, 2
+	mov byte [edi], 0x20 ; пробел
+	mov byte [edi+1], WHITE_BLACK
+	jmp .loop
 
-    .done_out:
-        ret
+.done_out:
+    ret
 
 input:
 .keyboard_handler:
@@ -347,6 +357,7 @@ get_message:
     test esi, esi
     jz .error
     ret
+    
 .error:
     mov esi, msg_error_general
     ret
@@ -381,5 +392,181 @@ print_char:
     sub edi, 2
     mov byte [edi], 0x20   ; пробел
     mov byte [edi+1], 0x07
+    
 .ret:
     ret
+    
+read_sector_lba48:
+	pusha
+	mov dx, 0x1F7
+	jmp .wait_ready
+
+.wait_ready: ; ожидание готовности контроллера
+	in al, dx
+	test al, 0x80
+	jnz .wait_ready
+	test al, 0x08
+	jnz .wait_ready
+	
+	mov dx, 0x1F6
+	mov al, 0xE0 ; 1110 0000: LBA=1, мастер=0, бит 4=1
+	out dx, al
+	
+	mov dx, 0x1F2
+	xor al, al
+	out dx, al
+	mov al, 1 ;1 сектор
+	out dx, al
+	
+    mov eax, [cluster_low]  ; младшие 32 бита
+    mov ebx, [cluster_high]
+    
+    mov dx, 0x1F3
+    out dx, al ;0
+    mov dx, 0x1F4
+    shr eax, 8
+    out dx, al ;1
+    mov dx, 0x1F5
+    shr eax, 8
+    out dx, al ;2
+    
+    mov eax, [cluster_low]
+    shr eax, 24
+    mov dx, 0x1F3
+    out dx, al
+    
+    ; LBA4 (биты 32-39)
+    mov eax, [cluster_high]
+    mov dx, 0x1F4
+    out dx, al
+
+    ; LBA5 (биты 40-47)
+    mov dx, 0x1F5
+    shr eax, 8
+    out dx, al
+
+    ; READ SECTORS EXT (0x24)
+    mov dx, 0x1F7
+    mov al, 0x24
+    out dx, al
+    
+.wait_drq:
+    in al, dx
+    test al, 0x80
+    jnz .wait_drq
+    test al, 0x08
+    jz .wait_drq
+
+    mov ecx, 256
+    mov dx, 0x1F0
+    rep insw
+
+    popa
+    ret
+    
+; cluster_low / cluster_high — LBA как в read_sector_lba48
+; esi — адрес буфера для записи
+write_sector_lba48:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+
+    mov dx, 0x1F7
+
+.wait_ready:
+    in al, dx
+    test al, 0x80
+    jnz .wait_ready
+    test al, 0x08        ; DRQ перед командой должен быть 0, не 1
+    jnz .wait_ready
+
+    mov dx, 0x1F6
+    mov al, 0xE0
+    out dx, al
+
+    mov dx, 0x1F2
+    xor al, al
+    out dx, al
+    mov al, 1
+    out dx, al
+
+    ; LBA48 пишется в 0x1F3..0x1F5 дважды: сначала HOB (старшие), потом current (младшие)
+
+    ; HOB
+    mov eax, [cluster_low]
+    shr eax, 24
+    mov dx, 0x1F3
+    out dx, al           ; LBA3 (биты 24-31)
+
+    mov eax, [cluster_high]
+    mov dx, 0x1F4
+    out dx, al           ; LBA4 (биты 32-39)
+
+    shr eax, 8
+    mov dx, 0x1F5
+    out dx, al           ; LBA5 (биты 40-47)
+
+    ; current
+    mov eax, [cluster_low]
+    mov dx, 0x1F3
+    out dx, al           ; LBA0 (биты 0-7)
+    shr eax, 8
+    mov dx, 0x1F4
+    out dx, al           ; LBA1 (биты 8-15)
+    shr eax, 8
+    mov dx, 0x1F5
+    out dx, al           ; LBA2 (биты 16-23)
+
+    mov dx, 0x1F7
+    mov al, 0x34         ; WRITE SECTORS EXT
+    out dx, al
+
+.wait_drq:
+    in al, dx
+    test al, 0x80
+    jnz .wait_drq
+    test al, 0x01        ; ERR
+    jnz .error
+    test al, 0x20        ; DF
+    jnz .error
+    test al, 0x08
+    jz .wait_drq
+
+    mov ecx, 256
+    mov dx, 0x1F0
+    rep outsw
+
+    mov dx, 0x1F7
+    mov al, 0xEA         ; FLUSH CACHE EXT
+    out dx, al
+
+.wait_flush:
+    in al, dx
+    test al, 0x80
+    jnz .wait_flush
+    test al, 0x01
+    jnz .error
+
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    clc
+    ret
+
+.error:
+    mov ah, al
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    add sp, 2
+    stc
+    ret
+

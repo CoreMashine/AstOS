@@ -65,6 +65,8 @@ lsm_to_bp_one: ; перевод одной записи из лсм в б+. eax 
 	push ebx
 	
 	cld
+	cmp [eax + 4], 0x00
+	je .ret
 	mov esi, [eax + 4] ; имя
 	mov edi, buffer_name_deamon
 	mov ecx, 8
@@ -81,6 +83,8 @@ lsm_to_bp_one: ; перевод одной записи из лсм в б+. eax 
 	call delete_lsm
 	call new_record
 	pop ebx
+
+.ret:
 	ret
 
 ; ключ б+ дерева - имя из lsm
