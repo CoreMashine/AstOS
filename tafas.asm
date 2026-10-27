@@ -8,7 +8,7 @@ struc memtable_node
     .ext:        resd 1      ; 20 — расширение (используются младшие 24 бита)
     .flags:      resb 1      ; 24 — флаги
     .ptr:        resb 4      ; 25 — указатель
-    .pad:        resb 7      ; 29 - выравнивание
+    .pad:        resb 3      ; 29 - выравнивание
 endstruc
 
 ; лист B+ дерева
@@ -56,6 +56,8 @@ extern cluster_high
 global BPT_M
 global buffer_name_deamon
 global buffer_ext_deamon
+
+global load_node
 
 section .data
     current_id dd 1 ;текущий id lsm
@@ -331,32 +333,116 @@ range:
     ret
 
 merge_bp: ; ebx - левый, eax - правый, ecx - родитель
-    push edi
-    push edx
-    push esi
-    xor edx, edx ; колво операций пройденных
-    movzx esi, byte [ebx + bpt_leaf_node.n_keys]  ; колво оставшихся
-    
-.merge_bp_f:
-    mov edi, dword [ebx + bpt_leaf_node.keys + edx*8]
-    
-    push esi
-    xor esi, BPT_M ; esi = BPT_M - esi
-    mov dword [eax + bpt_leaf_node.keys + esi*8], edi ; копирование
-    pop esi
-    
-    inc edx ; операторы изменение
-    dec esi
-    dec [ebx + bpt_leaf_node.n_keys]
-    inc [eax + bpt_leaf_node.n_keys]
-    inc [ecx + bpt_leaf_node.n_keys]
-    
-    cmp esi, 0
-    jne .merge_bp_f
-    
-    pop esi
-    pop edx
-    pop edi
+	push edi
+	push edx
+	push esi
+	push ebp
+	
+	; найти правый child в родителе
+	movzx edx, byte [ecx + bpt_internal_node.n_keys]
+	xor edi, edi
+	
+.find_right:
+	cmp edi, edx
+	ja .bad
+	cmp [ecx + bpt_internal_node.children + edi*4], eax
+	je .found_right
+	inc edi
+	jmp .find_right
+	
+.found_right:
+	test edi, edi
+	jz .bad
+	mov esi, edi
+	dec esi ; индекс левого child
+	cmp [ecx + bpt_internal_node.children + esi*4], ebx
+	jne .bad
+	
+	; проверить вместимость: L + R <= BPT_M
+	movzx edx, byte [ebx + bpt_leaf_node.n_keys] ; колво в левом
+	movzx esi, byte [eax + bpt_leaf_node.n_keys] ; колво в правом
+	mov ebp, edx
+	add ebp, esi
+	cmp ebp, BPT_M
+	ja .bad
+	
+	; копирование right -> left
+	xor edi, edi ; номер элемента
+	
+.copy_merge_bp:
+	cmp edi, esi
+	jae .copy_done
+	; копирование 8-байтный ключ
+	mov ebp, [eax + bpt_leaf_node.keys + edi*8]
+	mov [ebx + bpt_leaf_node.keys + edx*8], ebp
+	mov ebp, [eax + bpt_leaf_node.keys + edi*8 + 4]
+	mov [ebx + bpt_leaf_node.keys + edx*8 + 4], ebp
+	; копирование 4-байтное значение
+	mov ebp, [eax + bpt_leaf_node.values + edi*4]
+	mov [ebx + bpt_leaf_node.values + edx*4], ebp
+	inc edi
+	inc edx
+	jmp .copy_merge_bp
+	
+.copy_done:
+	mov [ebx + bpt_leaf_node.n_keys], dl ; обновить n_keys
+	mov ebp, [eax + bpt_leaf_node.next] ; left.next = right.next
+	mov [ebx + bpt_leaf_node.next], ebp
+	
+	; заново найти правый child в родителе
+	movzx edx, byte [ecx + bpt_internal_node.n_keys]
+	xor edi, edi
+	
+.find_right2:
+	cmp edi, edx
+	ja .bad
+	cmp [ecx + bpt_internal_node.children + edi*4], eax
+	je .found_right2
+	inc edi
+	jmp .find_right2
+	
+.found_right2:
+	mov esi, edi
+	dec esi ; индекс разделителя = индекс левого child
+	
+	; сдвиг ключей родителя влево
+	mov edi, esi
+	
+.shift_keys_bp:
+	mov ebp, edx
+	dec ebp
+	cmp edi, ebp
+	jge .shift_children_bp
+	; сдвиг 8-байтного ключа
+	mov ebp, [ecx + bpt_internal_node.keys + edi*8 + 8]
+	mov [ecx + bpt_internal_node.keys + edi*8], ebp
+	mov ebp, [ecx + bpt_internal_node.keys + edi*8 + 12]
+	mov [ecx + bpt_internal_node.keys + edi*8 + 4], ebp
+	inc edi
+	jmp .shift_keys_bp
+	
+.shift_children_bp:
+	mov edi, esi
+	inc edi ; с правого child
+	
+.shift_children_f:
+	cmp edi, edx
+	jge .dec_n_bp
+	mov ebp, [ecx + bpt_internal_node.children + edi*4 + 4] ; сдвиг child
+	mov [ecx + bpt_internal_node.children + edi*4], ebp
+	inc edi
+	jmp .shift_children_f
+	
+.dec_n_bp:
+	dec byte [ecx + bpt_internal_node.n_keys] ; -1 ключ в родителе
+	mov byte [eax + bpt_leaf_node.n_keys], 0 ; правый пуст
+	
+.bad:
+	pop ebp
+	pop esi
+	pop edx
+	pop edi
+	ret
     
 open_bp:
     push edi
@@ -968,4 +1054,4 @@ make_83_key:
     xor edx, eax                         ; замешать расширение в старший dword
     pop  eax
     ret
-    
+

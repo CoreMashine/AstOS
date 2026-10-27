@@ -31,6 +31,8 @@ extern write_sector_lba48
 extern cluster_high
 extern cluster_low
 
+extern run_program
+
 global var_type_out
 global keyboad_input
 global read_point    ; указатель на читаемый
@@ -565,7 +567,7 @@ kernel:
 	call deamon
     cli                     ; запретить прерывания
 
-    ; --- PM1a_CNT ---
+    ; PM1a_CN
     mov dx, [pm1a_port]
     test dx, dx
     jz .try_pm1b
@@ -973,6 +975,7 @@ acpi_init:
     jnz .skip_entry_xsdt    ; записи с адресом выше 4 ГБ
     cmp dword [eax], 'FACP'
     je .found_fadt
+    
 .skip_entry_xsdt:
     add ebx, 8
     loop .search_fadt_xsdt
@@ -1124,3 +1127,35 @@ find_mount_for_path:
     pop ebx
     ret
     
+; eax - указатель на начало файла, ebx - длина файла
+x_file_run:
+	cmp fs_type, 1
+	je .tafas_x_cmp
+	cmp fs_type, 0
+	je .fat32_x_cmp
+	
+	mov dword [var_type_out], 40
+    call output
+    mov byte [keyboad_input], 0
+    ret
+	
+.tafas_x_cmp:
+	jz .ret_c
+	call load_node
+	mov eax, edi
+	jmp .run
+	
+.fat32_x_cmp:
+	mov ebx, [eax + 11]
+	and ebx, 0x40
+	jz .ret_c
+	add eax, 32
+	jmp .run
+
+.ret_c:
+	ret
+
+; eax - адрес выполняемой программы
+.run:
+    call run_program
+    ret
