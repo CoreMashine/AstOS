@@ -27,11 +27,17 @@ extern buffer_name_dir
 extern deamon
 extern read_sector_lba48
 extern write_sector_lba48
+extern load_node
+
+extern fat_init
+extern fat_flush
+extern tafas_init
 
 extern cluster_high
 extern cluster_low
 
 extern run_program
+extern setup_idt
 
 global var_type_out
 global keyboad_input
@@ -67,22 +73,52 @@ endstruc
 
 mount_entry_size equ 584
 
+;   для pm_to_rm и rm_to_pm
+;   0x1000..0x10FF  16-битный код (копируется при вызове)
+;   0x1100..0x111F  результат INT 13h (drive_parameters)
+;   0x1120          BIOS drive number
+;   0x1121          CF от INT 13h
+;   0x1122          AH от INT 13h
+;   0x1130          far-return pointer {offset32,selector16}
+;   0x1136          сохранённый DS
+;   0x2000          вершина real-mode стека (растёт вниз)
+
+RM_CODE_ADDR equ 0x1000
+RM_CODE_SEG equ 0x0100       ; = RM_CODE_ADDR / 16
+RM_RESULT_ADDR equ 0x1100
+RM_RESULT_SEG equ 0x0110       ; = RM_RESULT_ADDR / 16
+RM_DRIVE_ADDR equ 0x1120
+RM_CF_ADDR equ 0x1121
+RM_AH_ADDR equ 0x1122
+RM_RETURN_PTR equ 0x1130
+RM_SAVE_DS equ 0x1136
+RM_STACK_TOP equ 0x2000
+
+RM_CODE_PHYS equ 0x1000
+RM_GDTR_PHYS equ 0x1100
+RM_CALLBACK equ 0x1106
+RM_STACK_TOP equ 0x2000
+
+; Селекторы в GDT (у GRUB это 0x08/0x10; поменяй, если свой GDT)
+PM_CODE_SEL equ 0x08
+PM_DATA_SEL equ 0x10
+
+RM_DRIVE equ 0x1200    ; 1 байт: номер BIOS-диска
+RM_PARAMS equ 0x1204    ; 26 байт: буфер INT 13h AH=48h
+RM_CF equ 0x1220    ; 1 байт: CF
+RM_AH equ 0x1221    ; 1 байт: AH
+RM_CALLBACK2 equ 0x1300    ; куда копируем сам callback
+
 section .data
 	var_type_out dd 0
 	keyboad_input db 0
 	len_buffer db 0
-	; Значение 0 означает непечатный символ (или отпускание)
-	scancode_to_index:
-		db 0,0,1,2,3,4,5,6,7,8,9,10,11,12,0,0 ; 0x00-0x0F
-		db 13,14,15,16,17,18,19,20,21,22,23,24,0,0,25,26 ; 0x10-0x1F
-		db 27,28,29,30,31,32,33,34,35,36,0,37,38,39,40,41 ; 0x20-0x2F
-		db 42,43,44,45,46,47,0,0,0,48 ; 0x30-0x39
 		
 	scancode_to_ascii:
 		db 0,0,'1','2','3','4','5','6','7','8','9','0','-','=',0,0
 		db 'q','w','e','r','t','y','u','i','o','p','[',']',0,0,'a','s'
-		db 'd','f','g','h','j','k','l',';',"'",0,0,'z','x','c','v','b'
-		db 'n','m',',','.','/',0,0,0,0,' '
+		db 'd','f','g','h','j','k','l',';',"'",0,0,0,'z','x','c','v'
+		db 'b','n','m',',','.','/',0,0,0,' '
 		
 	open_str    db 'open ',0
 	perm_str    db 'perm ',0
@@ -99,6 +135,7 @@ section .data
 	rename_str  db 'rename ',0
 	move_str    db 'move ',0
 	listdisk_str db 'listdisk',0
+	execute_str db 'execute ',0
 	
     pm1a_port dw 0          ; порт PM1a_CNT
     pm1b_port dw 0          ; порт PM1b_CNT
@@ -116,18 +153,33 @@ section .data
     
     rig db 0
     
-    now_directory resb 256
-    oper_directory_1 resb 256
-    oper_directory_2 resb 256
-    
     fs_type db 1 ; 0 - fat32; 1 - tafas; 2 - неизвестная
     
 	active_mount dd 0
+	
+	cusb_saved_cr0   dd 0
+    cusb_saved_gdtr  times 6 db 0
+    cusb_saved_idtr  times 6 db 0
+    cusb_saved_esp   dd 0
+    idtr_real        times 6 db 0
+    
+    pm_saved_esp dd 0
+	pm_saved_gdtr times 6 db 0
+	pm_saved_idtr times 6 db 0
+	pm_ivt_desc times 6 db 0
 
 section .bss
 	search_guid resb 16
 	fs_superblock resb 512
 	mount_table times MOUNT_MAX * mount_entry_size db 0
+	
+	now_directory resb 256
+    oper_directory_1 resb 256
+    oper_directory_2 resb 256
+    
+	temp_stack resb 4096
+    temp_stack_top resd 1
+    big_stack_top resd 1
 
 section .text
 	call check_usb
@@ -137,8 +189,18 @@ _start:
 	jmp kernel_init
 
 kernel_init:
-	mov multiboot_info, ebx
+	; настройка стека
+    mov esp, temp_stack + 4096
+    mov [multiboot_info], ebx
+
+    call setup_big_stack
+    mov esp, [big_stack_top]
 	
+	call check_usb
+    call acpi_init
+    call setup_idt
+    sti
+    
 	mov edi, VIDEO_MEM
 	mov dword [var_type_out], 44
 	call output
@@ -150,14 +212,23 @@ kernel_init:
     call output
     mov dword [var_type_out], 0
     
-    call check_usb
-    call acpi_init
-    
     call .check_file_system
-    cmp byte [fs_type], 2
-    jne kernel
+    cmp byte [fs_type], 0
+    je .fs_fat32
+    cmp byte [fs_type], 1
+    je .fs_tafas
+    ; неизвестно
     mov dword [var_type_out], 6
     call output
+    jmp kernel
+
+.fs_fat32:
+    call fat_init
+    jmp kernel
+
+.fs_tafas:
+    call tafas_init
+    jmp kernel
     
 
 .check_file_system:
@@ -214,7 +285,7 @@ kernel:
 
 ; получить указатель на текущую запись
 .get_active_mount:
-	mov [active_mount], 
+	; mov [active_mount], 
     mov eax, [active_mount]
     imul eax, mount_entry_size
     add eax, mount_table
@@ -251,54 +322,50 @@ kernel:
 	
 .input:
     movzx eax, byte [keyboad_input]
-    test al, 0x80
+    test al, 0x80                 ; отпускание
     jnz .clear_and_ret
     cmp al, 0x39
-    ja .clear_and_ret
+    ja  .clear_and_ret            ; выше Space
 
-    movzx ebx, al
-    movzx ecx, byte [scancode_to_index + ebx]
-    test ecx, ecx
-    jz .not_print_scancode
+    mov ebx, eax                  ; EBX = scancode
 
-    ; ecx – индекс от 1 до 48 (как в scancode_to_ascii)
-    movzx eax, byte [scancode_to_ascii + ecx]   ; ASCII-код
-    ; вывод символа напрямую
-    call print_char
+    ; непечатные
+    cmp bl, 0x1C                  ; Enter
+    je  .enter
+    cmp bl, 0x0E                  ; Backspace
+    je  .backspace
 
-    ; символ в буфер ввода
+    ; обычные
+    movzx eax, byte [scancode_to_ascii + ebx]
+    test al, al
+    jz  .clear_and_ret            ; непечатный
+
+    call print_char               ; EDI = курсор, AL = символ
+
     movzx ebx, byte [len_buffer]
     mov [buffer_input + ebx], al
     inc byte [len_buffer]
+    ; fallthrough в .clear_and_ret
 
-    jmp .clear_and_ret
-    
 .clear_and_ret:
     mov byte [keyboad_input], 0
     ret
 
-.not_print_scancode:
-    cmp al, 0x1C ; Enter
-    je .enter
-    cmp al, 0x0E ; Backspace
-    je .backspace
-    jmp .clear_and_ret
-
 .enter:
     mov dword [var_type_out], 107
     movzx eax, byte [len_buffer]
-	mov [buffer_input + eax], 0
-    inc len_buffer
+    mov [buffer_input + eax], 0
+    inc byte [len_buffer]
     call .done
     call .command_proc
     jmp .clear_and_ret
-    
+
 .backspace:
     cmp byte [len_buffer], 0
-    je .clear_and_ret
-    dec byte [len_buffer]          ; уменьшение длины
-    movzx eax, byte [len_buffer]   ; eax = новая длина
-    mov byte [buffer_input + eax], 0     ; зануление бывшего последнего символа
+    je  .clear_and_ret
+    dec byte [len_buffer]
+    movzx eax, byte [len_buffer]
+    mov byte [buffer_input + eax], 0
     mov dword [var_type_out], 108
     call output
     jmp .clear_and_ret
@@ -328,6 +395,10 @@ kernel:
 	je .move_compose
 	cmp byte [buffer_input], 104 ; h
 	je .help_compose
+	cmp byte [buffer_input], 101 ; e
+	je .execute_compose
+	cmp byte [buffer_input], 108 ; l
+	je .listdisk_compose
 	jmp .unknown_command
 
 .p_compose:
@@ -562,7 +633,21 @@ kernel:
     pop esi
     je .move
     jmp .unknown_command
-
+    
+.execute_compose:
+    push esi
+    push edi
+    push ecx
+    mov esi, buffer_input
+    mov edi, execute_str
+    mov ecx, 8
+    repe cmpsb
+    pop ecx
+    pop edi
+    pop esi
+    je .execute
+    jmp .unknown_command
+    
 .poweroff:
 	call deamon
     cli                     ; запретить прерывания
@@ -616,7 +701,10 @@ kernel:
 	ret
     
 .path:
-	mov [oper_directory_1], now_directory
+	mov esi, now_directory
+	mov edi, oper_directory_1
+	mov ecx, 64
+	rep movsd
     ret
     
 .copy:
@@ -626,13 +714,21 @@ kernel:
 	call copy
 	ret
     
+.execute:
+	mov edx, 1
+	call .take_inp
+	call give_cluster
+	call x_file_run
+	ret
+	
 .clear:
     push eax
     push ecx
     mov edi, VIDEO_MEM
     mov ecx, 25 * 80
     mov ax, 0x0720            ; ' ' + WHITE_BLACK (0x07)
-    rep stosw                 ; залить всё
+    shr ecx, 2
+    rep stosd                 ; залить всё
     mov edi, VIDEO_MEM        ; курсор обратно в начало
     pop ecx
     pop eax
@@ -691,8 +787,8 @@ kernel:
     ; сохранить полный путь (с префиксом) в now_directory
     mov esi, oper_directory_1
     mov edi, now_directory
-    mov ecx, 256
-    rep movsb
+    mov ecx, 64
+    rep movsd
 
     ret
     
@@ -758,6 +854,7 @@ kernel:
 	
     call .skip_word
     call .skip_spaces
+    call .read_next
     ret
 
 .read_next:
@@ -998,54 +1095,84 @@ acpi_init:
     popad
     ret
     
-    
 check_usb:
-    pusha
-    push ds
-    push es
+    pushad
+    mov byte [if_live_usb], 0
 
-    ; ES = DS (сегмент данных)
-    push ds
-    pop es
+    ; есть ли boot_device в MBI
+	mov ebx, [multiboot_info]
+	test dword [ebx], 1 << 1
+    jz .done
+    mov al, [ebx + 12]
+    test al, 0x80                 ; должен быть 0x80+
+    jz .done
+    mov [RM_DRIVE], al
 
-    ; Заполнить размер буфера
-    mov byte [drive_params], 0x1A
+    ; callback в нижнюю память
+    cld
+    mov esi, int13_callback
+    mov edi, RM_CALLBACK2
+    mov ecx, int13_callback_end - int13_callback
+    rep movsb
 
-    ; Вызов BIOS
-    mov ah, 48h
-    mov si, drive_params
-    int 13h
-    jc .not_usb
+    ; в rm и ждать, пока callback не вернётся через rm_to_pm
+    mov esi, RM_CALLBACK2
+    call pm_to_rm
 
-    ; Флаг съёмности
-    test byte [drive_params + 0x12], 1
-    jz .not_usb
+    ; возврат в pm
+    cmp byte [RM_CF], 0
+    jne .done                     ; INT 13h вернул ошибку
 
-    ; исключение флоппи (DL < 0x80)
-    cmp dl, 0x80
-    jb .not_usb
+    test byte [RM_PARAMS + 2], 0x04
+    jz .done
 
-    jmp .done
-
-.not_usb:
-    mov [if_live_usb], 0
-    pop es
-    pop ds
-    popa
-    ret
+    mov byte [if_live_usb], 1
 
 .done:
-    mov [if_live_usb], 1
-    pop es
-    pop ds
-    popa
+    popad
     ret
 
+; 16-битный callback: INT 13h AH=48h
+bits 16
+int13_callback:
+    push ds
+    push es
+    pusha
+
+    xor ax, ax
+    mov ds, ax
+
+    mov ax, RM_PARAMS / 16        ; ES:DI = 0x1204
+    mov es, ax
+    xor di, di
+    mov word [es:di], 26          ; размер буфера
+
+    mov dl, [RM_DRIVE]
+    mov ah, 0x48
+    mov si, di
+    int 0x13
+
+    mov byte [RM_CF], 0
+    jnc .no_cf
+    mov byte [RM_CF], 1
+    
+.no_cf:
+    mov [RM_AH], ah
+
+    popa
+    pop es
+    pop ds
+    ret
+    
+int13_callback_end:
+bits 32
+
 get_mem_simple:
-    test dword [multiboot_info], 1
+	mov ebx, [multiboot_info]
+    test dword [ebx], 1
     jz .no_info_mem
     
-    mov eax, [multiboot_info + 8]
+    mov eax, [ebx + 8]
     add eax, 1024
 	ret
 	
@@ -1127,11 +1254,14 @@ find_mount_for_path:
     pop ebx
     ret
     
-; eax - указатель на начало файла, ebx - длина файла
+read_file_fd: ; fd -> адрес
+	ret
+	
+; eax - указатель на начало файла
 x_file_run:
-	cmp fs_type, 1
+	cmp [fs_type], 1
 	je .tafas_x_cmp
-	cmp fs_type, 0
+	cmp [fs_type], 0
 	je .fat32_x_cmp
 	
 	mov dword [var_type_out], 40
@@ -1158,4 +1288,162 @@ x_file_run:
 ; eax - адрес выполняемой программы
 .run:
     call run_program
+    ret
+    
+pm_to_rm:
+    cli
+    mov [pm_saved_esp], esp
+    sgdt [pm_saved_gdtr]
+    sidt [pm_saved_idtr]
+
+    mov [RM_CALLBACK], si        ; запомнить callback
+
+    ; скопировать GDTR в нижнюю память
+    cld
+    mov esi, pm_saved_gdtr
+    mov edi, RM_GDTR_PHYS
+    mov ecx, 6
+    rep movsb
+
+    ; скопировать RM-стаб в нижнюю память
+    mov esi, rm_blob
+    mov edi, RM_CODE_PHYS
+    mov ecx, rm_blob_end - rm_blob
+    rep movsb
+
+    ; подменить IDT на real-mode IVT (base=0, limit=0x3FF)
+    mov word  [pm_ivt_desc], 0x03FF
+    mov dword [pm_ivt_desc + 2], 0
+    lidt [pm_ivt_desc]
+
+    ; выключить PE
+    mov eax, cr0
+    and eax, ~1
+    mov cr0, eax
+
+    ; far jmp в RM. CS = 0, offset = RM_CODE_PHYS.
+    ; После PE=0 это интерпретируется как RM: база 0, лимит 0xFFFF, D=0.
+    jmp 0x0000:RM_CODE_PHYS
+
+; rm_blob — 16-битный код, копируется в RM_CODE_PHYS
+bits 16
+rm_blob:
+rm_stub:
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, RM_STACK_TOP
+
+    sti                          ; BIOS может опираться на таймер/клавиатуру
+    call word [RM_CALLBACK]      ; вызвать callback
+    cli
+
+; rm_to_pm — возврат в protected mode.
+; Вызывается из RM-стаба; делает ret в адрес,
+; оставленный вызывающим call pm_to_rm.
+rm_to_pm:
+    lgdt [RM_GDTR_PHYS]          ; в RM адреса те же, lgdt работает
+
+    mov eax, cr0
+    or eax, 1
+    mov cr0, eax
+
+    ; far jmp в PM. 0x66 = префикс operand-size, 0xEA = far jmp.
+    db 0x66, 0xEA
+    dd rm_to_pm.pm_resume
+    dw PM_CODE_SEL
+
+bits 32
+.pm_resume:
+    mov ax, PM_DATA_SEL
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+
+    lidt [pm_saved_idtr]
+    mov esp, [pm_saved_esp]
+    sti
+    ret
+rm_blob_end:
+
+; -> [big_stack_top] = 0.75 * top_of_available_RAM (выровнено вниз на 16)
+setup_big_stack:
+    pushad
+
+    mov ebx, [multiboot_info]
+
+    ; mmap (бит 6)
+    test dword [ebx], (1 << 6)
+    jz .fallback_mem_upper
+
+    mov esi, [ebx + 48]              ; mmap_addr
+    mov ecx, [ebx + 44]              ; mmap_length
+    xor edx, edx                     ; edx = максимальный конец available-региона
+
+.parse:
+    test ecx, ecx
+    jz .have_top
+
+    mov eax, [esi]                   ; size записи
+    cmp dword [esi + 20], 1          ; type == available?
+    jne .next
+
+    ; end = base + length (64-бит, но хватит младших 32 при отсутствии >4G)
+    mov edi, [esi + 12]              ; length.lo
+    add edi, [esi + 4]               ; + base.lo
+    mov ebp, [esi + 16]              ; length.hi
+    adc ebp, [esi + 8]               ; + base.hi
+    test ebp, ebp
+    jnz .next                        ; регион выше 4 ГБ
+
+    cmp edi, edx
+    jbe .next
+    mov edx, edi                     ; edx = max(end)
+
+.next:
+    add esi, eax
+    add esi, 4
+    sub ecx, eax
+    sub ecx, 4
+    jmp .parse
+
+.have_top:
+    test edx, edx
+    jz .fallback_mem_upper
+    mov eax, edx
+    jmp .compute_3_4
+
+.fallback_mem_upper:
+    ; mem_upper — КБ от 1 МБ
+    test dword [ebx], 1
+    jz .no_ram
+    mov eax, [ebx + 8]               ; KB
+    shl eax, 10                      ; -> байты
+    add eax, 0x100000                ; + 1 МБ
+
+.compute_3_4:
+    ; eax = top RAM; big_top = eax - eax/4 = 3/4*eax (без переполнения)
+    mov ecx, eax
+    shr ecx, 2
+    sub eax, ecx
+
+    ; выровнять вниз на 16 (для SSE/AAPCS)
+    and eax, ~0xF
+
+    ; не дать стеку упасть ниже 4 мб
+    cmp eax, 0x400000
+    jae .store
+    mov eax, 0x400000
+    
+.store:
+    mov [big_stack_top], eax
+    popad
+    ret
+
+.no_ram:
+    mov dword [big_stack_top], 0x400000   ; минимум 4 МБ
+    popad
     ret
