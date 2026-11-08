@@ -6,12 +6,13 @@ global read_sector_lba48
 global write_sector_lba48
 global cluster_low
 global cluster_high
+global print_char
 
 extern keyboad_input ;нажатая клавиша
 extern var_type_out
 
-VIDEO_MEM equ 0xB8000      ; Начало видеопамяти
-ROW_SIZE equ 160          ; Байт в одной строке (80 символов * 2 байта)
+VIDEO_MEM equ 0xB8000        ; Начало видеопамяти
+ROW_SIZE equ 160             ; Байт в одной строке (80 символов * 2 байта)
 WHITE_BLACK equ 0x07         ; Цвет: белый текст на чёрном фоне
 
 section .data
@@ -21,7 +22,7 @@ cluster_low dd 0
     
 ; ====== СИСТЕМНЫЕ СООБЩЕНИЯ ======
 msg_hello db "AstOS. Добро пожаловать. help для помощи.",0 ;1
-msg_help db "open {имя файла} - открыть файл",10,"delete {имя} - удалить",10,"perm {имя файла} {право} - изменить права (na/ro/rw/x/all/rx)",10,"go {путь} - перейти в папку",10,"info - структура активной директории",10,"new {имя файла} - создать файл",10,"rename {имя} {новое имя}",10,"newdir {имя папки} - создать папку",10,"help - справка",10,"path - текущий абсолютный путь",10,"copy {абсолютный путь к файлу} {абсолютный путь перемещения} - копирование",10,"move {абсолютный путь к файлу} {абсолютный путь перемещения} - перенос",10,"clear - отчистка экрана",10,"poweroff - выключение",10,"mount {устройство} {точка монтирования} - подключение диска/другого раздела",10,"df - свободное место на дисках",10,"umount {точка монтирования} - отключение диска",10,"find {имя} - поиск файлов по имени",0 ;2
+msg_help db "open {имя файла} - открыть файл",10,"delete {имя} - удалить",10,"perm {имя файла} {право} - изменить права (na/ro/rw/x/all/rx)",10,"go {путь} - перейти в папку",10,"info - структура активной директории",10,"new {имя файла} - создать файл",10,"rename {имя} {новое имя}",10,"newdir {имя папки} - создать папку",10,"help - справка",10,"path - текущий абсолютный путь",10,"copy {абсолютный путь к файлу} {абсолютный путь перемещения} - копирование",10,"move {абсолютный путь к файлу} {абсолютный путь перемещения} - перенос",10,"clear - отчистка экрана",10,"poweroff - выключение",10,"mount {устройство} {точка монтирования} - подключение диска/другого раздела",10,"df - свободное место на дисках",10,"umount {точка монтирования} - отключение диска",10,"find {имя} - поиск файлов по имени",10,"execute {имя} - выполнение исполняемого файла"0 ;2
 msg_goodbye db "До свидания.",0 ;3
 
 ; Ошибки
@@ -298,14 +299,14 @@ output:
     cmp al, 1               ; Это стирание?
     je .backspace           ; Если да — на логику стирания
         
-        ; --- ПЕЧАТЬ ОБЫЧНОГО СИМВОЛА ---
+    ; печать обычного символа
     stosb                   ; Запись символ в [EDI], EDI++
     mov al, WHITE_BLACK     ; Загрузка цвета
     stosb                   ; Запись цвет в [EDI], EDI++
     jmp .loop               ; Следующий символ
 
 .new_line:
-		; смещение от начала видеопамяти
+	; смещение от начала видеопамяти
 	mov eax, edi
 	sub eax, VIDEO_MEM      ; eax = смещение в байтах
 	xor edx, edx
@@ -371,6 +372,10 @@ print_char:
     stosb
     mov eax, 0x07
     stosb
+    
+    cmp edi, VIDEO_MEM + ROW_SIZE * 25
+    jae .scroll
+    
     ret
 
 .newline:
@@ -383,16 +388,52 @@ print_char:
     div ecx             ; eax = номер строки, edx = смещение внутри строки
     sub edi, edx        ; вернуться в начало текущей строки
     add edi, ROW_SIZE   ; перейти на следующую
+    
+    mov eax, ROW_SIZE
+    imul eax, 25
+    cmp edi, eax
+    jge .scroll
+    
     pop eax
     ret
 
+.scroll:
+	push esi
+	push ecx
+	push eax
+	
+	cld
+	mov esi, VIDEO_MEM
+	mov edi, esi
+	add esi, ROW_SIZE
+	mov ecx, ROW_SIZE
+	imul ecx, 24
+	shr ecx, 2
+	rep movsd
+	
+	mov edi, ROW_SIZE
+	imul edi, 24
+	add edi, VIDEO_MEM
+    mov ecx, 160
+    shr ecx, 2
+    mov eax, 0x0720            ; ' ' + WHITE_BLACK (0x07)
+    rep stosd                 ; залить всё
+	
+	pop eax
+	pop ecx
+	pop esi
+	
+	mov edi, VIDEO_MEM + ROW_SIZE * 24
+	
+	ret
+	
 .backspace:
     cmp edi, VIDEO_MEM
     jbe .ret
     sub edi, 2
     mov byte [edi], 0x20   ; пробел
     mov byte [edi+1], 0x07
-    
+
 .ret:
     ret
     

@@ -1,9 +1,10 @@
 extern new_record
 extern buffer_name_deamon
+
 global deamon
+global init_deamon
 
 section .data
-    buffer_copy_cluster resb 0x640000      ; 10 МБ
     buffer_size equ 0x640000
     flags db 1  ; 0x01 - работает/не работает (сейчас)
 				; 0x02 - надо начать/не надо
@@ -14,6 +15,9 @@ section .data
 				; 0x40 - нужен полный пересбор B+ tree
 				; 0x80 - запрошена остановка
 
+sectiion .bss
+	buffer_copy_cluster resb 0x640000      ; 10 МБ
+	
 section .text
 	
 init_deamon:
@@ -54,6 +58,7 @@ deamon:
 
 .done:
 	xor flags, 0x01
+	pop al
 	ret
 
 .done_all_good:
@@ -69,8 +74,8 @@ lsm_to_bp_one: ; перевод одной записи из лсм в б+. eax 
 	je .ret
 	mov esi, [eax + 4] ; имя
 	mov edi, buffer_name_deamon
-	mov ecx, 8
-	rep movsb
+	mov ecx, 2
+	rep movsd
 
 	cld
 	mov esi, [eax + 20] ; расширение

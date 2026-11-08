@@ -53,11 +53,14 @@ extern write_sector_lba48
 extern cluster_low
 extern cluster_high
 
+extern init_deamon
+
 global BPT_M
 global buffer_name_deamon
 global buffer_ext_deamon
 
 global load_node
+global tafas_init
 
 section .data
     current_id dd 1 ;текущий id lsm
@@ -93,6 +96,10 @@ section .bss
     node_buf resb 4096
 
 section .text
+
+tafas_init:
+	call init_deamon
+	ret
 
 ; аллокатор для take_adress_lsm
 ; Возвращает указатель в eax или 0 если место кончилось
@@ -310,9 +317,9 @@ range:
     mov esi, [edi + edx*4]         ; указатель на кластер (values 4 байта)
     mov edi, cluster_buffer
     push edi
-    mov ecx, 4096
+    mov ecx, 1024
     cld
-    rep movsb
+    rep dword
     pop edi
     ; тут cluster_buffer содержит данные
     pop edx
@@ -985,39 +992,39 @@ copy_bp:
     ; 32 байта структуры
     push esi
     push edi
-    mov  esi, [copy_src]
-    mov  edi, [copy_new]
-    mov  ecx, NODE_HDR
+    mov esi, [copy_src]
+    mov edi, [copy_new]
+    mov ecx, NODE_HDR
     cld
     rep movsb
-    pop  edi
-    pop  esi
+    pop edi
+    pop esi
 
-    mov  esi, [copy_new]
+    mov esi, [copy_new]
 
     ; новый id
-    mov  eax, [current_id]
-    mov  [esi + memtable_node.id], eax
-    inc  dword [current_id]
+    mov eax, [current_id]
+    mov [esi + memtable_node.id], eax
+    inc dword [current_id]
 
     ; новый parent_id, если задан
-    mov  eax, [copy_dst_dir]
+    mov eax, [copy_dst_dir]
     test eax, eax
-    jz   .keep_parent
-    mov  eax, [eax + memtable_node.id]
-    mov  [esi + memtable_node.parent_id], eax
+    jz .keep_parent
+    mov eax, [eax + memtable_node.id]
+    mov [esi + memtable_node.parent_id], eax
     
 .keep_parent:
     ; новое имя из buffer_name_deamon
-    mov  eax, [buffer_name_deamon]
-    mov  [esi + memtable_node.name], eax
-    mov  eax, [buffer_name_deamon + 4]
-    mov  [esi + memtable_node.name + 4], eax
+    mov eax, [buffer_name_deamon]
+    mov [esi + memtable_node.name], eax
+    mov eax, [buffer_name_deamon + 4]
+    mov [esi + memtable_node.name + 4], eax
 
     ; вставка в B+ (ключ = имя)
-    mov  ecx, [buffer_name_deamon]
-    mov  edx, [buffer_name_deamon + 4]
-    mov  eax, esi
+    mov ecx, [buffer_name_deamon]
+    mov edx, [buffer_name_deamon + 4]
+    mov eax, esi
     call bpt_insert
 
 .done:
@@ -1040,7 +1047,25 @@ store_node:
     call write_sector_lba48
     ret
     
-alloc_disk_cluster: ; TODO
+; -> eax = LBA
+alloc_disk_cluster:
+	cld
+	mov [cluster_high], 0
+	mov [cluster_low], 0
+	mov eax, 0
+	mov edi, cluster_buffer
+
+.loop:
+	call read_sector_lba48
+	mov ecx, 512
+	repe scasd
+	cmp edi, 512
+	jb .done
+	inc [cluster_low]
+	jmp .loop
+
+.done:
+	mov eax, [cluster_low]
 	ret
 	
 ; Вход:  buffer_name_deamon (11 байт: 8 имени + 3 расширения)
@@ -1052,6 +1077,6 @@ make_83_key:
     mov eax, [buffer_name_deamon + 8]    ; расш[0..2] + мусор в 4-м байте
     and eax, 0x00FFFFFF                  ; оставить только 3 байта расширения
     xor edx, eax                         ; замешать расширение в старший dword
-    pop  eax
+    pop eax
     ret
 
