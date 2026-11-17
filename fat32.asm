@@ -63,6 +63,10 @@ global output
 global fat_init
 global fat_flush
 
+global read_cluster
+global fat_get
+global cluster_buffer
+
 extern name
 extern ext
 extern rig
@@ -187,6 +191,34 @@ fat_put:
     pop ecx
     ret
     
+inp1_to_ne:
+	mov esi, oper_directory_1
+	mov edi, name
+	mov ecx, 2
+	rep movsd
+	
+	mov esi, oper_directory_1
+	add esi, 8
+	mov edi, ext
+	mov ecx, 3
+	rep movsb
+	
+	ret
+
+inp2_to_ne:
+	mov esi, oper_directory_2
+	mov edi, name
+	mov ecx, 2
+	rep movsd
+	
+	mov esi, oper_directory_2
+	add esi, 8
+	mov edi, ext
+	mov ecx, 3
+	rep movsb
+	
+	ret
+
 read_file: ; oper_directory_1 -> вывод в IO.asm
     ; вход: eax = DIR_ENTRY*
     test eax, eax
@@ -243,6 +275,7 @@ create_file: ; oper_directory_1 name ->
 	ret
 
 change_file:
+	call inp1_to_ne
 	push ebp
 	mov ebp, record_b
 	
@@ -289,6 +322,7 @@ create_dir: ; oper_directory_1 name ->
 	ret
 	
 change_dir:
+	call inp1_to_ne
 	push ebp
 	mov ebp, record_b
 	
@@ -350,7 +384,7 @@ copy:
     je .only_entry
 
     ; первый новый кластер
-    call give_cluster
+    call find_free
     cmp eax, 0
     je .error_no_space
     mov edx, eax          ; edx = текущий новый кластер
@@ -632,6 +666,7 @@ find_in_dir:
 	mov dword [var_type_out], 83
     	call output
     	mov dword [var_type_out], 0
+    	xor eax, eax
     jmp .done
     
 .found:
@@ -651,7 +686,7 @@ give_cluster:
 	ret
 
 change_perm:
-	mov eax, [oper_directory_1]
+	mov eax, oper_directory_1
 	call dir_to_adress
 	cmp [oper_directory_2], "r"
 	je .r
@@ -827,16 +862,6 @@ read_dir: ; вывод структуры директории
     mov ebx, cluster_buffer
     mov esi, 128                ; 4096 / 32
     
-.scan:
-    cmp byte [ebx], 0
-    je .not_found
-    cmp byte [ebx], 0xE5
-    je .skip
-    call take_name
-    test byte [ebx + 11], 0x08  ; метка тома
-    jz .print_name_file
-    jnz .print_name_folder
-    
 .skip:
     add ebx, 32
 	dec esi
@@ -866,35 +891,54 @@ read_dir: ; вывод структуры директории
     pop ebx
     ret
 	
+.scan:
+    cmp byte [ebx], 0
+    je .not_found
+    cmp byte [ebx], 0xE5          ; удалённая запись — пропуск
+    je .skip
+    test byte [ebx + 11], 0x08    ; метка тома — пропуск
+    jnz .skip
+    call take_name
+    test byte [ebx + 11], 0x10    ; бит каталога
+    jnz .print_name_folder
+
 .print_name_file:
-	mov eax, buffer_file_out
-	dec ebx
-	cmp ebx, 0
-	je .print_name
-	jmp $
+    push esi                      ; сохранить счётчик записей
+    mov esi, buffer_file_out
+    jmp .print_entry
 
 .print_name_folder:
-	mov eax, buffer_folder_out
-	dec ebx
-	cmp ebx, 0
-	je .print_name
-	jmp $
+    push esi
+    mov esi, buffer_folder_out
 
-.print_name:
-    mov ebx, 12
-    mov eax, buffer_name_out
+.print_entry:
+    cld
     
-.loop_name:
-    mov al, [eax]      ; загрузить символ
+.print_prefix_loop:               ; вывод префикса "[FILE]" / "[FOLDER]"
+    lodsb
+    test al, al
+    jz .print_prefix_done
+    movzx eax, al
     call print_char
-    inc eax
-    dec ebx
-    jnz .loop_name
-    ; перевод строки
-    mov al, 10
+    jmp .print_prefix_loop
+    
+.print_prefix_done:
+    mov esi, buffer_name_out
+    push ebp
+    mov ebp, 12
+    
+.print_name_loop:
+    lodsb
+    movzx eax, al                 ; обнулить старшие 24 бита
     call print_char
-    ret
-	
+    dec ebp
+    jnz .print_name_loop
+    pop ebp
+    mov eax, 10                   ; перенос
+    call print_char
+    pop esi                       ; восстановить счётчик записей
+    jmp .skip                     ; продолжить сканирование каталога
+    
 take_name: ; кластер ebx вывод в buffer_name_out 8.3
 	push esi
 	push edi
@@ -1043,3 +1087,4 @@ new_r_sector:
 .no_space:
     popad
     ret
+    

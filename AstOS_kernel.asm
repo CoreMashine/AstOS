@@ -39,6 +39,9 @@ extern cluster_low
 extern run_program
 extern setup_idt
 
+extern tafas_lookup
+extern tafas_read
+
 global var_type_out
 global keyboad_input
 global read_point    ; указатель на читаемый
@@ -56,6 +59,13 @@ global oper_directory_1 ; директория операции 1
 global oper_directory_2 ; директория операции 2
 
 global get_mem_simple
+
+global boot_part_start
+global tafas_part_start
+
+global open_file_fd
+global read_file_fd
+global close_file_fd
 
 VIDEO_MEM equ 0xB8000
 MOUNT_MAX equ 8 ; максимум подключаемых дисков
@@ -83,10 +93,6 @@ mount_entry_size equ 584
 ;   0x1136          сохранённый DS
 ;   0x2000          вершина real-mode стека (растёт вниз)
 
-RM_CODE_ADDR equ 0x1000
-RM_CODE_SEG equ 0x0100       ; = RM_CODE_ADDR / 16
-RM_RESULT_ADDR equ 0x1100
-RM_RESULT_SEG equ 0x0110       ; = RM_RESULT_ADDR / 16
 RM_DRIVE_ADDR equ 0x1120
 RM_CF_ADDR equ 0x1121
 RM_AH_ADDR equ 0x1122
@@ -97,7 +103,6 @@ RM_STACK_TOP equ 0x2000
 RM_CODE_PHYS equ 0x1000
 RM_GDTR_PHYS equ 0x1100
 RM_CALLBACK equ 0x1106
-RM_STACK_TOP equ 0x2000
 
 ; Селекторы в GDT (у GRUB это 0x08/0x10; поменяй, если свой GDT)
 PM_CODE_SEL equ 0x08
@@ -107,7 +112,9 @@ RM_DRIVE equ 0x1200    ; 1 байт: номер BIOS-диска
 RM_PARAMS equ 0x1204    ; 26 байт: буфер INT 13h AH=48h
 RM_CF equ 0x1220    ; 1 байт: CF
 RM_AH equ 0x1221    ; 1 байт: AH
-RM_CALLBACK2 equ 0x1300    ; куда копируем сам callback
+RM_CALLBACK2 equ 0x1300    ; куда сам callback
+
+FD_MAX equ 32
 
 section .data
 	var_type_out dd 0
@@ -167,6 +174,15 @@ section .data
 	pm_saved_gdtr times 6 db 0
 	pm_saved_idtr times 6 db 0
 	pm_ivt_desc times 6 db 0
+	
+    boot_part_start  dd 0
+    tafas_part_start dd 0
+
+
+	read_remain  dd 0
+	read_buf     dd 0
+	read_start   dd 0
+	read_fd_off  dd 0
 
 section .bss
 	search_guid resb 16
@@ -180,12 +196,14 @@ section .bss
 	temp_stack resb 4096
     temp_stack_top resd 1
     big_stack_top resd 1
+    
+    fd_table times FD_MAX * 8 db 0
 
 section .text
-	call check_usb
 	global _start
 	
 _start:
+	call check_usb
 	jmp kernel_init
 
 kernel_init:
@@ -196,6 +214,7 @@ kernel_init:
     call setup_big_stack
     mov esp, [big_stack_top]
 	
+	call find_partitions
 	call check_usb
     call acpi_init
     call setup_idt
@@ -210,6 +229,8 @@ kernel_init:
 	call output
 	mov dword [var_type_out], 1
     call output
+	mov dword [var_type_out], 12
+    call output
     mov dword [var_type_out], 0
     
     call .check_file_system
@@ -223,7 +244,6 @@ kernel_init:
     jmp kernel
 
 .fs_fat32:
-    call fat_init
     jmp kernel
 
 .fs_tafas:
@@ -235,32 +255,54 @@ kernel_init:
     pusha
     push ds
     push es
-    push ds
-    pop es
 
-    mov dword [cluster_low], 0
+    ; FAT32
+    mov eax, [boot_part_start]
+    test eax, eax
+    jz .cfs_try_tafas
+
+    mov [cluster_low], eax
     mov dword [cluster_high], 0
     mov edi, fs_superblock
     call read_sector_lba48
 
-    ; tafas
+    cmp word [fs_superblock + 510], 0xAA55
+    jne .cfs_try_tafas
+    cmp dword [fs_superblock + 0x52], 'FAT3'
+    jne .cfs_try_tafas
+    cmp dword [fs_superblock + 0x56], '2   '
+    jne .cfs_try_tafas
+
+    call fat_init
+
+.cfs_try_tafas:
+    mov eax, [tafas_part_start]
+    test eax, eax
+    jz .cfs_only_fat32
+
+    mov [cluster_low], eax
+    mov dword [cluster_high], 0
+    mov edi, fs_superblock
+    call read_sector_lba48
+
     cmp dword [fs_superblock + 0], 'TAFA'
-    jne .cfs_try_fat32
+    jne .cfs_only_fat32
     cmp byte  [fs_superblock + 4], 'S'
-    jne .cfs_try_fat32
-    mov byte [fs_type], 1
+    jne .cfs_only_fat32
+
+    mov byte [fs_type], 1             ; TAFAS — основная
     jmp .cfs_done
 
-.cfs_try_fat32:
-    cmp word [fs_superblock + 510], 0xAA55
-    jne .cfs_unknown
-
-    cmp dword [fs_superblock + 0x52], 'FAT3'
-    jne .cfs_unknown
-    cmp dword [fs_superblock + 0x56], '2   '
-    jne .cfs_unknown
-
-    mov byte [fs_type], 0
+.cfs_only_fat32:
+    ; TAFAS нет — на FAT32
+    cmp byte [fs_type], 2             ; 2 = не найден (по умолчанию)
+    jne .cfs_done                     ; fat_init уже сработал. fs_type=0 не факт
+    
+    ; проверить FAT32
+    mov eax, [boot_part_start]
+    test eax, eax
+    jz .cfs_unknown
+    mov byte [fs_type], 0             ; FAT32 основная
     jmp .cfs_done
 
 .cfs_unknown:
@@ -348,6 +390,8 @@ kernel:
     ; fallthrough в .clear_and_ret
 
 .clear_and_ret:
+	mov dword [var_type_out], 12
+    call output
     mov byte [keyboad_input], 0
     ret
 
@@ -755,6 +799,7 @@ kernel:
 	mov ebx, esp
 	call .take_inp
 	call give_cluster
+	mov ebx, eax
 	call delete
 	ret
     
@@ -809,7 +854,7 @@ kernel:
     ret
     
 .help:
-	mov dword [var_type_out], 6
+	mov dword [var_type_out], 2
     	call output
 	jmp .clear_and_ret
 	
@@ -817,7 +862,7 @@ kernel:
 	mov edx, 2
 	mov ebx, esp
 	call .take_inp
-	mov eax, buffer_name_dir
+	mov eax, oper_directory_1
 	call dir_to_adress
 	
 	push esp
@@ -827,8 +872,15 @@ kernel:
     ret
     
 .move:
-	call .copy
-	call .delete
+    call .copy
+    test eax, eax
+    jnz .move_fail
+    call .delete
+    ret
+    
+.move_fail:
+    mov dword [var_type_out], 62   ; msg_move_error_dest
+    call output
     ret
     
 .listdisk:
@@ -961,10 +1013,12 @@ kernel:
 	mov dl, ebx
 	sub ebx, 0x80
 	
+	call pm_to_rm
 	mov ah, 48h
 	mov si, buffer_size_disk
 	mov word [si], 30
 	int 13h
+	call rm_to_pm
 	jc .error_disk_info
 	
     mov eax, [buffer_size_disk + 14]
@@ -1254,9 +1308,6 @@ find_mount_for_path:
     pop ebx
     ret
     
-read_file_fd: ; fd -> адрес
-	ret
-	
 ; eax - указатель на начало файла
 x_file_run:
 	cmp [fs_type], 1
@@ -1270,7 +1321,8 @@ x_file_run:
     ret
 	
 .tafas_x_cmp:
-	jz .ret_c
+	; установить zf в позицию  флага "исполняемый" на данном файле
+	; jz .ret_c
 	call load_node
 	mov eax, edi
 	jmp .run
@@ -1447,3 +1499,289 @@ setup_big_stack:
     mov dword [big_stack_top], 0x400000   ; минимум 4 МБ
     popad
     ret
+    
+find_partitions:
+    pushad
+    push es
+
+    ; MBR
+    mov dword [cluster_low], 0
+    mov dword [cluster_high], 0
+    mov edi, fs_superblock
+    call read_sector_lba48
+
+    cmp word [fs_superblock + 510], 0xAA55
+    jne .done
+
+    ; 4 записи partition table по 16 байт с offset 446
+    mov esi, fs_superblock + 446
+    mov ecx, 4
+    
+.scan:
+    mov al, [esi + 4]                 ; тип
+    cmp al, 0x0B                      ; FAT32 CHS
+    je .fat32
+    cmp al, 0x0C                      ; FAT32 LBA
+    je .fat32
+    cmp al, 0xAA                      ; TAFAS
+    je .tafas
+    jmp .next
+    
+.fat32:
+    mov eax, [esi + 8]                ; LBA_start
+    mov [boot_part_start], eax
+    jmp .next
+    
+.tafas:
+    mov eax, [esi + 8]
+    mov [tafas_part_start], eax
+    
+.next:
+    add esi, 16
+    loop .scan
+
+.done:
+    pop es
+    popad
+    ret
+    
+open_file_fd:
+    push ebx
+    push ecx
+    push edx
+
+    cmp byte [fs_type], 1
+    je .tafas
+    cmp byte [fs_type], 0
+    je .fat32
+    mov eax, -38                ; ENOSYS
+    jmp .done
+
+.tafas:
+    mov esi, eax
+    call tafas_lookup
+    test eax, eax
+    jz .fail
+    mov edx, eax
+    jmp .alloc_slot
+
+.fat32:
+    call dir_to_adress
+    test eax, eax
+    jz .fail
+    mov edx, eax
+
+.alloc_slot:
+    mov ecx, 3
+    
+.find:
+    cmp ecx, FD_MAX
+    jge .too_many
+    mov ebx, ecx
+    shl ebx, 3
+    cmp dword [fd_table + ebx], 0
+    je .found
+    inc ecx
+    jmp .find
+    
+.found:
+    mov [fd_table + ebx], edx
+    mov dword [fd_table + ebx + 4], 0
+    mov eax, ecx
+    jmp .done
+    
+.too_many:
+    mov eax, -24
+    jmp .done
+    
+.fail:
+    mov eax, -2
+    
+.done:
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+
+; eax = fd
+close_file_fd:
+    cmp eax, 3
+    jl .bad
+    cmp eax, FD_MAX
+    jge .bad
+    mov ebx, eax
+    shl ebx, 3
+    mov dword [fd_table + ebx], 0
+    mov dword [fd_table + ebx + 4], 0
+    xor eax, eax
+    ret
+    
+.bad:
+    mov eax, -9
+    ret
+
+; eax = fd, ecx = buf, edx = count -> eax = прочитано (или -errno)
+read_file_fd:
+    push ebx
+    push esi
+    push edi
+    push ebp
+    
+    cmp byte [fs_type], 1
+    je .tafas_path
+    cmp byte [fs_type], 0
+    je .fat32_path
+    mov eax, -38
+    jmp .pop_ret
+
+.tafas_path:
+    cmp eax, 3
+    jl .ebadf
+    cmp eax, FD_MAX
+    jge .ebadf
+    mov ebx, eax
+    shl ebx, 3
+    mov eax, [fd_table + ebx]
+    test eax, eax
+    jz .ebadf
+    push ebx
+    mov esi, [fd_table + ebx + 4]
+    push ecx
+    push edx
+    call tafas_read
+    pop edx
+    pop ecx
+    pop ebx
+    test eax, eax
+    jle .pop_ret
+    add [fd_table + ebx + 4], eax
+    jmp .pop_ret
+
+.fat32_path:
+    cmp eax, 3
+    jl .ebadf
+    cmp eax, FD_MAX
+    jge .ebadf
+
+    mov ebx, eax
+    shl ebx, 3
+    mov esi, [fd_table + ebx]
+    test esi, esi
+    jz .ebadf
+
+    mov ebp, [fd_table + ebx + 4]      ; offset
+    mov [read_fd_off], ebx
+    mov [read_buf], ecx
+    mov [read_start], ecx
+
+    ; remain = min(file_size - offset, count)
+    mov eax, [esi + 28]
+    sub eax, ebp
+    jbe .done0
+    cmp eax, edx
+    jbe .sz_ok
+    mov eax, edx
+    jmp .pop_ret
+    
+.sz_ok:
+    mov [read_remain], eax
+
+    ; стартовый кластер (смещения: 20 = high, 26 = low)
+    movzx eax, word [esi + 20]
+    shl eax, 16
+    movzx ecx, word [esi + 26]
+    or eax, ecx
+    test eax, eax
+    jz .done0
+
+    ; пропуск целых кластеров
+    
+.skip_loop:
+    cmp ebp, 4096
+    jb .at_offset
+    push eax
+    mov ecx, eax
+    call fat_get
+    mov ecx, eax
+    pop eax
+    cmp ecx, 0x0FFFFFF8
+    jae .done0
+    mov eax, ecx
+    sub ebp, 4096
+    jmp .skip_loop
+
+.at_offset:
+    ; eax = cluster, ebp = offset внутри кластера (0..4095)
+    
+.read_loop:
+    push eax
+    mov ecx, eax
+    call read_cluster
+    pop eax
+
+    mov ecx, [read_remain]
+    test ecx, ecx
+    jz .done1
+
+    mov edx, 4096
+    sub edx, ebp
+    cmp ecx, edx
+    jbe .use_remain
+    mov ecx, edx
+    
+.use_remain:
+    mov esi, cluster_buffer
+    add esi, ebp
+    mov edi, [read_buf]
+    
+.copy:
+    test ecx, ecx
+    jz .next_chunk
+    mov dl, [esi]
+    mov [edi], dl
+    inc esi
+    inc edi
+    inc dword [read_buf]
+    dec ecx
+    dec dword [read_remain]
+    jmp .copy
+
+.next_chunk:
+    xor ebp, ebp
+    cmp dword [read_remain], 0
+    je .done1
+    push eax
+    mov ecx, eax
+    call fat_get
+    pop ecx
+    cmp eax, 0x0FFFFFF8
+    jae .done1
+    jmp .read_loop
+
+.done1:
+    mov eax, [read_buf]
+    sub eax, [read_start]
+    mov ebx, [read_fd_off]
+    add [fd_table + ebx + 4], eax      ; сдвиг offset
+    pop ebp
+    pop edi
+    pop esi
+    pop ebx
+    ret
+    
+.done0:
+    xor eax, eax
+    pop ebp
+    pop edi
+    pop esi
+    pop ebx
+    ret
+    
+.ebadf:
+    mov eax, -9
+    pop ebp
+    pop edi
+    pop esi
+    pop ebx
+    ret
+    

@@ -13,6 +13,9 @@ extern delete
 extern dir_to_adress
 extern print_char
 extern input
+extern read_file_fd
+extern open_file_fd
+extern close_file_fd
 
 section .data
 align 16
@@ -174,11 +177,20 @@ syscall_entry:
 
 ;  open / close / lseek / brk / ioctl / fcntl / kill / nanosleep 
 .sys_open:
-    mov eax, -2                ; -ENOENT
+    mov eax, ebx
+    call open_file_fd
     jmp .return
 
 .sys_close:
-    xor eax, eax
+    mov eax, ebx
+    call close_file_fd
+    jmp .return
+
+.sys_read:
+    test ebx, ebx
+    jz .read_stdin
+    mov eax, ebx
+    call read_file_fd
     jmp .return
 
 .sys_lseek:
@@ -206,7 +218,7 @@ syscall_entry:
     jmp .return
 
 ;  read (3): ebx=fd, ecx=buf, edx=count 
-.sys_read:
+.read_stdin:
     cmp ebx, 0
     jne .read_ebadf
     mov edi, ecx               ; buf
@@ -424,7 +436,6 @@ syscall_entry:
     push dword [esp + 40]      ; EFLAGS из кадра int 0x80
     popfd
     mov esp, [saved_shell_esp]
-    sub esp, 4
     ret
 
 .return:
