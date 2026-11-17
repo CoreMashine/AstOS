@@ -15,13 +15,13 @@ section .data
 				; 0x40 - нужен полный пересбор B+ tree
 				; 0x80 - запрошена остановка
 
-sectiion .bss
+section .bss
 	buffer_copy_cluster resb 0x640000      ; 10 МБ
 	
 section .text
 	
 init_deamon:
-	mov flags, 0b00010000
+	mov flags, 0b00001000
 	ret
 	
 deamon:
@@ -87,9 +87,9 @@ lsm_to_bp_one: ; перевод одной записи из лсм в б+. eax 
 	
 	call delete_lsm
 	call new_record
-	pop ebx
 
 .ret:
+	pop ebx
 	ret
 
 ; ключ б+ дерева - имя из lsm

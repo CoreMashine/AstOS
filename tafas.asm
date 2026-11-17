@@ -38,7 +38,7 @@ CLUSTER_SIZE         equ 4096
 FIRST_CLUSTER_OFFSET equ 0x1000
 
 ; максимальное число ключей в одном узле
-BPT_M equ 255                               ; BPT_M = 2^n-1 либо менять xor esi, BPT_M
+BPT_M equ 254                            ; BPT_M = 2^n-1 либо менять xor esi, BPT_M
 BPT_CHILDREN equ 512
 ; минимум
 BPT_MIN equ 155
@@ -55,12 +55,18 @@ extern cluster_high
 
 extern init_deamon
 
+extern tafas_part_start
+
 global BPT_M
 global buffer_name_deamon
 global buffer_ext_deamon
 
 global load_node
 global tafas_init
+
+global tafas_lookup
+global tafas_read
+global tafas_load
 
 section .data
     current_id dd 1 ;текущий id lsm
@@ -71,8 +77,6 @@ section .data
     need_key dq 0  ; нужный ключ
     
     heap_pos dd 0
-    
-    cluster_buffer resb 4096
     
     bpt_root     dd 0        ; указатель на корень B+ дерева
     tmp_val      dd 0        ; значение на время вставки
@@ -93,13 +97,16 @@ section .bss
     bpt_path           resd 16      ; путь от корня к листу
     bpt_depth          resd 1       ; текущая глубина
     buffer_name_deamon resb 11
+    
     node_buf resb 4096
+    cluster_buffer resb 4096
 
 section .text
 
 tafas_init:
-	call init_deamon
-	ret
+    call tafas_load
+    call init_deamon
+    ret
 
 ; аллокатор для take_adress_lsm
 ; Возвращает указатель в eax или 0 если место кончилось
@@ -181,21 +188,17 @@ memtable_new:
 	call .take_adress_cluster
 	ret
 
-.take_adress_cluster: ; eax(id) - -> eax(adress)
-	push edi
-	mov edi, [current_id] ; addr = FIRST_CLUSTER_OFFSET + (id - 1) * CLUSTER_SIZE
-	dec edi
-	imul edi, CLUSTER_SIZE
-	add edi, FIRST_CLUSTER_OFFSET
-	
-    mov eax, [edi + memtable_node.ptr + 4]
-    pop edi
+.take_adress_cluster:       ; eax(id) -> eax(LBA)
+    dec eax
+    imul eax, CLUSTER_SIZE
+    add eax, FIRST_CLUSTER_OFFSET
+    shr eax, 9
     ret
 
 delete_lsm:
 	push edi
 	mov edi, [current_id]
-	mov qword [eax + edi*4], 0
+	mov dword [eax + edi*4], 0
 	pop edi
 	ret
 
@@ -238,9 +241,11 @@ bpt_alloc_leaf:
     mov edi, eax
 
     ; диск-кластер
+    push edi
     call alloc_disk_cluster     ; -> eax = LBA
+    pop edi
     test eax, eax
-    jz .oom
+    jz .have_pos
     mov [edi + bpt_leaf_node.disk_lba], eax
 
     ; обнулить узел и пометить как лист
@@ -255,7 +260,6 @@ bpt_alloc_leaf:
     cmp ebx, heap_start + 65536
     ja .oom
     mov [heap_pos], ebx
-    pop ebx
     ret
     
 .oom:
@@ -319,7 +323,7 @@ range:
     push edi
     mov ecx, 1024
     cld
-    rep dword
+    rep movsd
     pop edi
     ; тут cluster_buffer содержит данные
     pop edx
@@ -334,7 +338,7 @@ range:
 .next_leaf:
     mov ebx, [ebx + bpt_leaf_node.next]
     test ebx, ebx
-    jnz .range
+    jnz range
     
 .done:
     ret
@@ -801,32 +805,34 @@ bpt_internal_insert:
 delete_bp: ; eax - указатель на родителя
     push edx
     push ecx
-    
+    push esi
+
     movzx edx, byte [eax + bpt_internal_node.n_keys]
     xor ecx, ecx
-    
+
 .find_del:
     cmp ecx, edx
     jge .not_found_del
     ; сравнение ключа 64 бит
-    mov edi, [eax + bpt_internal_node.keys + ecx*8 + 4]  ; старшие 32 бита
+    mov edi, [eax + bpt_internal_node.keys + ecx*8 + 4]
     cmp edi, [tmp_key_high]
     jne .next_del
-    mov edi, [eax + bpt_internal_node.keys + ecx*8]      ; младшие 32 бита
+    mov edi, [eax + bpt_internal_node.keys + ecx*8]
     cmp edi, [tmp_key_low]
     je .found_del
-    
+
 .next_del:
     inc ecx
     jmp .find_del
 
 .found_del:
     mov edx, ecx
-    
+    movzx esi, byte [eax + bpt_internal_node.n_keys]
+
 .shift_del:
-    cmp edx, [eax + bpt_internal_node.n_keys]
+    cmp edx, esi
     jge .done_del
-    ; Сдвиг 8-байт ключ
+    ; Сдвиг 8-байтного ключа
     mov ecx, [eax + bpt_internal_node.keys + edx*8 + 8 + 4]
     mov [eax + bpt_internal_node.keys + edx*8 + 4], ecx
     mov ecx, [eax + bpt_internal_node.keys + edx*8 + 8]
@@ -841,14 +847,14 @@ delete_bp: ; eax - указатель на родителя
     dec byte [eax + bpt_internal_node.n_keys]
 
 .not_found_del:
+    pop esi
     pop ecx
     pop edx
     ret
 
 go_bp:
     ; поиск id_find в B+ дереве, корень — bpt_root
-    ; возврат: edx = индекс ключа, если найден
-    ;          edx = BPT_N_LVL, если не найден
+    ; возврат: edx = индекс ключа, если найден   edx = BPT_N_LVL, если не найден
     mov eax, [bpt_root]
     test eax, eax
     jz .empty
@@ -1057,11 +1063,11 @@ alloc_disk_cluster:
 
 .loop:
 	call read_sector_lba48
-	mov ecx, 512
+	mov ecx, 128
 	repe scasd
-	cmp edi, 512
+	cmp edi, 0
 	jb .done
-	inc [cluster_low]
+	inc dword [cluster_low]
 	jmp .loop
 
 .done:
@@ -1080,3 +1086,254 @@ make_83_key:
     pop eax
     ret
 
+
+; вход:  esi = путь ("file.txt" или "/file.txt")
+; выход: eax = memtable_node* или 0
+tafas_lookup:
+    push ebx
+    push ecx
+    push edx
+    push edi
+
+    ; путь -> 8.3 в buffer_name_deamon
+.skip:
+    cmp byte [esi], '/'
+    jne .start
+    inc esi
+    jmp .skip
+    
+.start:
+    mov edi, buffer_name_deamon
+    mov ecx, 11
+    mov al, ' '
+    cld
+    rep stosb
+
+    mov edi, buffer_name_deamon
+    mov ecx, 8
+    
+.copy_name:
+    mov al, [esi]
+    test al, al
+    jz .search
+    cmp al, '.'
+    je .ext
+    cmp al, '/'
+    je .search
+    test ecx, ecx
+    jz .skip_name
+    stosb
+    dec ecx
+    
+.skip_name:
+    inc esi
+    jmp .copy_name
+    
+.ext:
+    inc esi
+    mov edi, buffer_name_deamon + 8
+    mov ecx, 3
+    
+.copy_ext:
+    mov al, [esi]
+    test al, al
+    jz .search
+    cmp al, '/'
+    je .search
+    test ecx, ecx
+    jz .skip_ext
+    stosb
+    dec ecx
+    
+.skip_ext:
+    inc esi
+    jmp .copy_ext
+
+; линейный скан LSM 
+.search:
+    mov esi, heap_start
+    mov edi, [heap_pos]
+    
+.scan:
+    cmp esi, edi
+    jae .not_found
+    cmp dword [esi + memtable_node.id], 0
+    je .next
+    mov eax, [esi + memtable_node.name]
+    cmp eax, [buffer_name_deamon]
+    jne .next
+    mov eax, [esi + memtable_node.name + 4]
+    cmp eax, [buffer_name_deamon + 4]
+    jne .next
+    mov eax, [esi + memtable_node.ext]
+    and eax, 0x00FFFFFF
+    mov edx, [buffer_name_deamon + 8]
+    and edx, 0x00FFFFFF
+    cmp eax, edx
+    jne .next
+    mov eax, esi
+    jmp .done
+    
+.next:
+    add esi, NODE_HDR
+    jmp .scan
+    
+.not_found:
+    xor eax, eax
+    
+.done:
+    pop edi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+
+; вход:  eax = memtable_node*, ecx = buf, edx = count, esi = offset
+; выход: eax = прочитано байт
+tafas_read:
+    push ebx
+    push edi
+    push ebp
+    push esi                        ; [esp+0] = offset
+
+    test eax, eax
+    jz .zero
+
+    mov ebx, [eax + memtable_node.size]
+    sub ebx, [esp]                  ; size - offset
+    jle .zero
+    cmp ebx, edx
+    jbe .have_cnt
+    mov ebx, edx
+    
+.have_cnt:
+    mov eax, [eax + memtable_node.ptr]
+    test eax, eax
+    jz .zero
+
+    ; читаем 8 секторов в node_buf
+    mov edi, node_buf
+    mov ebp, 8
+    
+.sector:
+    push eax
+    push ebp
+    push edi
+    mov [cluster_low], eax
+    mov dword [cluster_high], 0
+    call read_sector_lba48
+    pop edi
+    pop ebp
+    pop eax
+    add edi, 512
+    inc eax
+    dec ebp
+    jnz .sector
+
+    ; копируем из node_buf+offset
+    mov esi, node_buf
+    add esi, [esp]
+    mov edi, ecx
+    mov ecx, ebx
+    mov eax, ecx
+    cld
+    rep movsb
+
+    pop esi
+    pop ebp
+    pop edi
+    pop ebx
+    ret
+    
+.zero:
+    xor eax, eax
+    pop esi
+    pop ebp
+    pop edi
+    pop ebx
+    ret
+    
+; загрузка LSM с диска: tafas_part_start -> heap_start
+tafas_load:
+    pushad
+
+    mov eax, [tafas_part_start]
+    test eax, eax
+    jz .ld_done
+
+    ; суперблок
+    mov [cluster_low], eax
+    mov dword [cluster_high], 0
+    mov edi, node_buf
+    call read_sector_lba48
+
+    cmp dword [node_buf], 'TAFA'
+    jne .ld_done
+    cmp byte  [node_buf + 4], 'S'
+    jne .ld_done
+
+    mov eax, [node_buf + 8]         ; node_count
+    test eax, eax
+    jz .ld_done
+    cmp eax, (65536 / NODE_HDR)
+    jbe .cnt_ok
+    mov eax, (65536 / NODE_HDR)
+.cnt_ok:
+    mov ebp, eax
+
+    mov eax, [tafas_part_start]
+    inc eax
+    mov ebx, eax                    ; текущий LBA
+    mov edi, heap_start
+
+    mov ecx, ebp
+    shl ecx, 5
+    add ecx, 511
+    shr ecx, 9
+
+.ld_loop:
+    test ecx, ecx
+    jz .ld_done
+    push ecx
+    push edi
+    push ebx
+    mov [cluster_low], ebx
+    mov dword [cluster_high], 0
+    call read_sector_lba48
+    pop ebx
+    pop edi
+    pop ecx
+    add edi, 512
+    inc ebx
+    dec ecx
+    jmp .ld_loop
+
+.ld_done:
+    mov eax, ebp
+    shl eax, 5
+    add eax, heap_start
+    mov [heap_pos], eax
+
+    mov esi, heap_start
+    mov edi, [heap_pos]
+    mov edx, 1
+    
+.id_scan:
+    cmp esi, edi
+    jae .id_done
+    mov eax, [esi + memtable_node.id]
+    cmp eax, edx
+    jbe .id_next
+    mov edx, eax
+    
+.id_next:
+    add esi, NODE_HDR
+    jmp .id_scan
+    
+.id_done:
+    inc edx
+    mov [current_id], edx
+
+    popad
+    ret
+    

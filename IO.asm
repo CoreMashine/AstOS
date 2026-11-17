@@ -303,7 +303,13 @@ output:
     stosb                   ; Запись символ в [EDI], EDI++
     mov al, WHITE_BLACK     ; Загрузка цвета
     stosb                   ; Запись цвет в [EDI], EDI++
+    cmp edi, VIDEO_MEM + ROW_SIZE * 25
+    jae .scroll_out
     jmp .loop               ; Следующий символ
+
+.scroll_out:
+    call scroll_up
+    jmp .loop
 
 .new_line:
 	; смещение от начала видеопамяти
@@ -314,6 +320,9 @@ output:
 	div ecx                 ; eax = номер строки, edx = смещение внутри строки (edx:eax / ecx)
 	sub edi, edx            ; возврат в начало текущей строки
 	add edi, ROW_SIZE       ; переход на следующую строку
+    cmp edi, VIDEO_MEM + ROW_SIZE * 25
+    jb .loop
+    call scroll_up
 	jmp .loop
 	
 .backspace:
@@ -327,6 +336,27 @@ output:
 .done_out:
     ret
 
+scroll_up:
+    push eax
+    push ecx
+    push esi
+    pushf
+    cld
+    mov esi, VIDEO_MEM + ROW_SIZE
+    mov edi, VIDEO_MEM
+    mov ecx, (ROW_SIZE * 24) / 4
+    rep movsd
+    mov edi, VIDEO_MEM + ROW_SIZE * 24
+    mov ecx, ROW_SIZE / 4
+    mov eax, 0x0720
+    rep stosd
+    popf
+    pop esi
+    pop ecx
+    pop eax
+    mov edi, VIDEO_MEM + ROW_SIZE * 24
+    ret
+    
 input:
 .keyboard_handler:
 	pushad
@@ -391,6 +421,7 @@ print_char:
     
     mov eax, ROW_SIZE
     imul eax, 25
+    add eax, VIDEO_MEM
     cmp edi, eax
     jge .scroll
     
@@ -512,8 +543,8 @@ write_sector_lba48:
     push bx
     push cx
     push dx
-    push si
-    push di
+    push esi
+    push edi
 
     mov dx, 0x1F7
 
@@ -591,8 +622,8 @@ write_sector_lba48:
     test al, 0x01
     jnz .error
 
-    pop di
-    pop si
+    pop edi
+    pop esi
     pop dx
     pop cx
     pop bx
@@ -602,8 +633,8 @@ write_sector_lba48:
 
 .error:
     mov ah, al
-    pop di
-    pop si
+    pop edi
+    pop esi
     pop dx
     pop cx
     pop bx
