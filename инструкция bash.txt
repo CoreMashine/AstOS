@@ -8,9 +8,15 @@ parted disk.img mklabel msdos
 parted disk.img mkpart primary fat32 1MiB 33MiB
 parted disk.img mkpart primary 33MiB 100%
 parted disk.img set 2 type 0xAA
+
 sudo losetup -P /dev/loop0 disk.img
 sudo mkfs.fat -F 32 /dev/loop0p1
+
+# Инициализация TAFAS
+echo -ne 'TAFAS\x00\x00\x00' | sudo dd of=/dev/loop0p2 bs=1 seek=0 conv=notrunc
+echo -ne '\x64\x00\x00\x00' | sudo dd of=/dev/loop0p2 bs=1 seek=8 conv=notrunc
+
 sudo losetup -d /dev/loop0
 
-# Запуск
+# Запуск qemu
 qemu-system-i386 -kernel AstOS.elf -drive file=disk.img,format=raw,if=ide -m 128M -no-reboot -d int,cpu_reset -D qemu.log
