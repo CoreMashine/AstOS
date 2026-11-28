@@ -58,7 +58,6 @@ global change_file
 global dir_to_adress
 global buffer_name_dir
 global give_cluster
-global output
 
 global fat_init
 global fat_flush
@@ -66,6 +65,8 @@ global fat_flush
 global read_cluster
 global fat_get
 global cluster_buffer
+
+global read_dir
 
 extern name
 extern ext
@@ -78,6 +79,7 @@ extern output
 extern var_type_out
 extern print_char
 extern fs_superblock
+extern keyboad_input
 
 extern write_sector_lba48
 extern read_sector_lba48
@@ -87,7 +89,6 @@ SECTORS_PER_CLUSTER equ 8
 root_cluster equ 2
 FAT_WINDOW_ENTRIES equ 128
 
-DATA_LBA         equ 0x100000    ; ReservedSecCnt + NumFATs*FATSz32
 FAT_MAX_CLUSTER  equ 0x10000     ; верхняя граница для find_free
 FAT_WIN_ENTRIES  equ 128         ; 512/4 записей в секторе
 
@@ -95,30 +96,55 @@ section .data
 	size dd 0
 	first_new_cluster dd 0
 	dir_c db 3
+
+	buffer_folder_out db "[FOLDER]", 0
+	buffer_file_out db "[FILE]", 0
+	
+    fat_win_lba     dd 0xFFFFFFFF
+    fat_dirty       db 0
+    fat_lba         dd 0
+    
+    data_lba dd 0                ; ReservedSecCnt + NumFATs*FATSz32
+
+section .bss
 	buffer_name_dir resb 256
 	buffer_name_out resb 12
 	cluster_buffer resb 4096 ; зависит от констант
 	name1 resb 11
-
-	buffer_folder_out db "[FOLDER]", 0
-	buffer_file_out db "[FILE]", 0
-
-section .bss
+	
     record_b resb 32
+    
     alignb 16
     start_fat       resb 512
-    fat_win_lba     dd 0xFFFFFFFF
-    fat_dirty       db 0
-    fat_lba         dd 0
 	
 section .text
 
 fat_init:
-    push eax
+	push eax
+	push ebx
+	push ecx
+	
+	; ReservedSecCnt
+	movzx eax, word [fs_superblock + BPB_FAT32.ReservedSecCnt]
+	
+	; NumFATs * FATSz32
+	movzx ebx, byte [fs_superblock + BPB_FAT32.NumFATs]
+	mov ecx, [fs_superblock + BPB_FAT32.FATSz32]
+	imul ebx, ecx
+	
+	add eax, ebx
+	
+	; HiddSec (скрытые сектора до начала раздела)
+	add eax, [fs_superblock + BPB_FAT32.HiddSec]
+	mov [data_lba], eax
+	
     movzx eax, word [fs_superblock + BPB_FAT32.ReservedSecCnt]
     mov [fat_lba], eax
     mov dword [fat_win_lba], -1
     mov byte [fat_dirty], 0
+    
+    pop ecx
+    pop ebx
     pop eax
     ret
 
@@ -261,7 +287,7 @@ read_file: ; oper_directory_1 -> вывод в IO.asm
     jmp .next_cluster
 
 .err_not_found:
-    mov dword [var_type_out], 4   ; «Файл не найден»
+    mov dword [var_type_out], 4
     call output
     
 .done:
@@ -292,7 +318,8 @@ change_file:
 	mov ecx, 3
 	rep movsb ; .ext
 	
-	mov [ebp + DIR_ENTRY.attr], rig
+	mov al, [rig]
+	mov [ebp + DIR_ENTRY.attr], al
 	mov [ebp + DIR_ENTRY.nt_reserved], 0
     mov [ebp + DIR_ENTRY.create_tenths], 0
     mov word [ebp + DIR_ENTRY.create_time], 0
@@ -340,7 +367,8 @@ change_dir:
 	rep movsb ; .ext
 
 	mov ax, [cluster_high]
-	mov [ebp + DIR_ENTRY.attr], rig
+	mov al, [rig]
+	mov [ebp + DIR_ENTRY.attr], al
 	mov [ebp + DIR_ENTRY.nt_reserved], 0
     mov [ebp + DIR_ENTRY.create_tenths], 0
     mov word [ebp + DIR_ENTRY.create_time], 0
@@ -349,7 +377,8 @@ change_dir:
     mov word [ebp + DIR_ENTRY.mod_time], 0
     mov word [ebp + DIR_ENTRY.mod_date], 0
     mov word [ebp + DIR_ENTRY.cluster_high], ax
-    mov word [ebp + DIR_ENTRY.cluster_low], [cluster_low]
+    mov ax, [cluster_low]
+    mov word [ebp + DIR_ENTRY.cluster_low], ax
     mov dword [ebp + DIR_ENTRY.file_size], 0
     
     pop ecx
@@ -737,7 +766,7 @@ change_perm:
 	je .rw
 	cmp [oper_directory_2 + 1], "o"
 	je .ro
-	cmp oper_directory_2 + 1, "x"
+	cmp [oper_directory_2 + 1], "x"
 	je .rx
 	
 	mov dword [var_type_out], 38
@@ -779,7 +808,7 @@ change_perm:
 read_cluster:
     sub ecx, 2
     imul ecx, SECTORS_PER_CLUSTER
-    add ecx, DATA_LBA          ; ecx = LBA первого сектора кластера
+    add ecx, [data_lba]          ; ecx = LBA первого сектора кластера
 
     mov edi, cluster_buffer
     mov edx, SECTORS_PER_CLUSTER  ; счётчик секторов
@@ -816,7 +845,7 @@ write_cluster:
     mov ebx, ecx
     sub ebx, 2
     imul ebx, SECTORS_PER_CLUSTER
-    add ebx, 0x100000
+    add ebx, [data_lba]
 
     mov esi, cluster_buffer
     mov edx, SECTORS_PER_CLUSTER
@@ -997,7 +1026,7 @@ new_record_fat:
     sub eax, 2
     mov ecx, SECTORS_PER_CLUSTER
     mul ecx
-    add eax, DATA_LBA
+    add eax, [data_lba]
     adc edx, 0
 
     mov [cluster_low], eax     ; младшие 32 бита
@@ -1080,7 +1109,7 @@ new_r_sector:
 .name_exists:
 	mov dword [var_type_out], 6
     	call output
-    	mov byte [keyboad_input], 0
+    	mov byte [var_type_out], 0
     popad
     ret
 

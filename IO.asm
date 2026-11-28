@@ -20,9 +20,9 @@ section .data
 cluster_high dd 0
 cluster_low dd 0
     
-; ====== СИСТЕМНЫЕ СООБЩЕНИЯ ======
+; СИСТЕМНЫЕ СООБЩЕНИЯ
 msg_hello db "AstOS. Добро пожаловать. help для помощи.",0 ;1
-msg_help db "open {имя файла} - открыть файл",10,"delete {имя} - удалить",10,"perm {имя файла} {право} - изменить права (na/ro/rw/x/all/rx)",10,"go {путь} - перейти в папку",10,"info - структура активной директории",10,"new {имя файла} - создать файл",10,"rename {имя} {новое имя}",10,"newdir {имя папки} - создать папку",10,"help - справка",10,"path - текущий абсолютный путь",10,"copy {абсолютный путь к файлу} {абсолютный путь перемещения} - копирование",10,"move {абсолютный путь к файлу} {абсолютный путь перемещения} - перенос",10,"clear - отчистка экрана",10,"poweroff - выключение",10,"mount {устройство} {точка монтирования} - подключение диска/другого раздела",10,"df - свободное место на дисках",10,"umount {точка монтирования} - отключение диска",10,"find {имя} - поиск файлов по имени",10,"execute {имя} - выполнение исполняемого файла"0 ;2
+msg_help db "open {имя файла} - открыть файл",10,"delete {имя} - удалить",10,"perm {имя файла} {право} - изменить права (na/ro/rw/x/all/rx)",10,"go {путь} - перейти в папку",10,"info - структура активной директории",10,"new {имя файла} - создать файл",10,"rename {имя} {новое имя}",10,"newdir {имя папки} - создать папку",10,"help - справка",10,"path - текущий абсолютный путь",10,"copy {абсолютный путь к файлу} {абсолютный путь перемещения} - копирование",10,"move {абсолютный путь к файлу} {абсолютный путь перемещения} - перенос",10,"clear - отчистка экрана",10,"poweroff - выключение",10,"mount {устройство} {точка монтирования} - подключение диска/другого раздела",10,"df - свободное место на дисках",10,"umount {точка монтирования} - отключение диска",10,"find {имя} - поиск файлов по имени",10,"execute {имя} - выполнение исполняемого файла",10,"deamon_tafas_on - включить демон перевода в TAFAS",10,"deamon_tafas_off - включить демон перевода в TAFAS",0 ;2
 msg_goodbye db "До свидания.",0 ;3
 
 ; Ошибки
@@ -87,7 +87,7 @@ msg_enter_path db "Введите путь: ",0 ;48
 ; Разное
 msg_no_files db "Папка пуста.",0 ;49
 
-; ====== НОВЫЕ СООБЩЕНИЯ ДЛЯ ДОПОЛНИТЕЛЬНЫХ КОМАНД ======
+; СООБЩЕНИЯ ДЛЯ ДОПОЛНИТЕЛЬНЫХ КОМАНД
 
 ; PATH
 msg_path_info db "Текущий абсолютный путь: ",0 ;50
@@ -141,13 +141,13 @@ msg_find_line db "  ",0 ;82
 msg_find_error_invalid_path db "Указанная директория не существует.",0 ;83
 msg_find_error_permission db "Нет прав для поиска в этой папке.",0 ;84
 
-; ====== ДОПОЛНИТЕЛЬНЫЕ ОБЩИЕ ======
+; ДОПОЛНИТЕЛЬНЫЕ ОБЩИЕ
 msg_operation_canceled db "Операция отменена пользователем.",0 ;85
 msg_out_of_memory db "Недостаточно памяти для выполнения операции.",0 ;86
 msg_invalid_absolute_path db "Требуется абсолютный путь.",0 ;87
 msg_not_implemented db "Функция ещё не реализована.",0 ;88
 
-; ====== КРИТИЧЕСКИЕ ОШИБКИ ======
+; КРИТИЧЕСКИЕ ОШИБКИ
 msg_boot_sector_error     db "Загрузочный сектор повреждён или отсутствует.",0 ;89
 msg_kernel_not_found      db "Kernel panic: ядро не загружено.",0 ;90
 msg_init_not_found        db "Системный процесс init не запущен.",0 ;91
@@ -470,10 +470,15 @@ print_char:
     
 read_sector_lba48:
 	pusha
+	push es
+	mov ax, 0x10
+    mov es, ax
 	mov dx, 0x1F7
-	jmp .wait_ready
+	mov ecx, 1000000
 
 .wait_ready: ; ожидание готовности контроллера
+	dec ecx
+	jz .error_no_disk
 	in al, dx
 	test al, 0x80
 	jnz .wait_ready
@@ -522,10 +527,17 @@ read_sector_lba48:
     mov al, 0x24
     out dx, al
     
+    mov ecx, 1000000
+    
 .wait_drq:
+	dec ecx
+	jz .error_no_disk
+	
     in al, dx
     test al, 0x80
     jnz .wait_drq
+    test al, 0x01
+    je .read_done
     test al, 0x08
     jz .wait_drq
 
@@ -533,8 +545,18 @@ read_sector_lba48:
     mov dx, 0x1F0
     rep insw
 
+.read_done:
+	pop es
     popa
     ret
+
+.error_no_disk:
+    mov dword [var_type_out], 101
+    call output
+	pop es
+    popa
+    ret
+
     
 ; cluster_low / cluster_high — LBA как в read_sector_lba48
 ; esi — адрес буфера для записи
@@ -545,10 +567,21 @@ write_sector_lba48:
     push dx
     push esi
     push edi
+    
+    	push es
+	mov ax, 0x10
+    mov es, ax
 
     mov dx, 0x1F7
+	mov ax, 0x10
+    mov es, ax
+    
+    mov ecx, 1000000
 
 .wait_ready:
+	dec ecx
+	jz .error_no_disk
+	
     in al, dx
     test al, 0x80
     jnz .wait_ready
@@ -580,7 +613,7 @@ write_sector_lba48:
     shr eax, 8
     mov dx, 0x1F5
     out dx, al           ; LBA5 (биты 40-47)
-
+    
     ; current
     mov eax, [cluster_low]
     mov dx, 0x1F3
@@ -595,8 +628,13 @@ write_sector_lba48:
     mov dx, 0x1F7
     mov al, 0x34         ; WRITE SECTORS EXT
     out dx, al
-
+    
+    mov ecx, 1000000
+    
 .wait_drq:
+	dec ecx
+	jz .error_no_disk
+	
     in al, dx
     test al, 0x80
     jnz .wait_drq
@@ -622,6 +660,7 @@ write_sector_lba48:
     test al, 0x01
     jnz .error
 
+	pop es
     pop edi
     pop esi
     pop dx
@@ -631,8 +670,14 @@ write_sector_lba48:
     clc
     ret
 
-.error:
+.error_no_disk:
+    mov dword [var_type_out], 101
+    call output
+
+.error:    
     mov ah, al
+    
+    pop es
     pop edi
     pop esi
     pop dx
@@ -641,4 +686,4 @@ write_sector_lba48:
     add sp, 2
     stc
     ret
-
+    
