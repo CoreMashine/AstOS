@@ -19,6 +19,7 @@ extern close_file_fd
 
 section .data
 align 16
+
 idt:
     times 256 * 8 db 0
 
@@ -70,6 +71,7 @@ setup_idt:
     mov edi, idt
     mov ecx, 256
     mov edx, default_isr
+    
 .fill:
     mov eax, edx
     mov word  [edi + 0], ax

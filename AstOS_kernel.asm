@@ -29,6 +29,8 @@ extern read_sector_lba48
 extern write_sector_lba48
 extern load_node
 
+extern cluster_buffer
+
 extern fat_init
 extern fat_flush
 extern tafas_init
@@ -41,6 +43,12 @@ extern setup_idt
 
 extern tafas_lookup
 extern tafas_read
+
+extern fat_get
+extern read_cluster
+extern size
+
+extern flags
 
 global var_type_out
 global keyboad_input
@@ -67,6 +75,9 @@ global open_file_fd
 global read_file_fd
 global close_file_fd
 
+global now_directory
+global fs_superblock
+
 VIDEO_MEM equ 0xB8000
 MOUNT_MAX equ 8 ; максимум подключаемых дисков
 
@@ -79,6 +90,23 @@ struc mount_entry
     .mp_len     resb 1     ; длина точки монтирования
     .mp         resb 63    ; "/", "/mnt/usb0", ...
     .super      resb 512   ; кэш суперблока/BPB
+endstruc
+
+struc DIR_ENTRY
+    .name:          resb 8      ; имя
+    .ext:           resb 3      ; расширение
+    .attr:          resb 1      ; атрибуты: бит 0 – только чтение (0x01) бит 1 – скрытый (0x02) бит 2 – системный (0x04) бит 3 – метка тома (0x08)
+                                ; бит 4 – подкаталог (0x10) бит 5 – архивный (0x20) бит 6– исполняемый (0x40), бит 7 – зарезервирован
+    .nt_reserved:   resb 1      ; зарезервировано (обычно 0)
+    .create_tenths: resb 1      ; сотни мс при создании
+    .create_time:   resw 1      ; время создания (упакованное)
+    .create_date:   resw 1      ; дата создания (упакованная)
+    .access_date:   resw 1      ; дата последнего доступа
+    .cluster_high:  resw 1      ; старшие 16 бит номера кластера
+    .mod_time:      resw 1      ; время модификации
+    .mod_date:      resw 1      ; дата модификации
+    .cluster_low:   resw 1      ; младшие 16 бит номера кластера
+    .file_size:     resd 1      ; размер файла в байтах
 endstruc
 
 mount_entry_size equ 584
@@ -143,6 +171,8 @@ section .data
 	move_str    db 'move ',0
 	listdisk_str db 'listdisk',0
 	execute_str db 'execute ',0
+	deamon_on_tafas_str db 'deamon_tafas_on',0
+	deamon_off_tafas_str db 'deamon_tafas_off',0
 	
     pm1a_port dw 0          ; порт PM1a_CNT
     pm1b_port dw 0          ; порт PM1b_CNT
@@ -150,17 +180,19 @@ section .data
     slp_typb  db 0          ; значение SLP_TYPb из FADT
     
     if_live_usb db 0
-    drive_params db 0x1A times 25 db 0    ; размер буфера для INT 13h AH=48h
+    drive_params:
+    db 0x1A
+    times 25 db 0    ; размер буфера для INT 13h AH=48h
     
     buffer_size_disk times 30 db 0
-    name dq 0
+    name times 2 dd 0
     ext times 3 db 0
     
     multiboot_info dd 1
     
     rig db 0
     
-    fs_type db 1 ; 0 - fat32; 1 - tafas; 2 - неизвестная
+    fs_type db 2 ; 0 - fat32; 1 - tafas; 2 - неизвестная
     
 	active_mount dd 0
 	
@@ -187,7 +219,7 @@ section .data
 section .bss
 	search_guid resb 16
 	fs_superblock resb 512
-	mount_table times MOUNT_MAX * mount_entry_size db 0
+	mount_table resb MOUNT_MAX * mount_entry_size
 	
 	now_directory resb 256
     oper_directory_1 resb 256
@@ -197,13 +229,12 @@ section .bss
     temp_stack_top resd 1
     big_stack_top resd 1
     
-    fd_table times FD_MAX * 8 db 0
+    fd_table resb FD_MAX * 8
 
 section .text
 	global _start
 	
 _start:
-	call check_usb
 	jmp kernel_init
 
 kernel_init:
@@ -233,7 +264,7 @@ kernel_init:
     call output
     mov dword [var_type_out], 0
     
-    call .check_file_system
+    call check_file_system
     cmp byte [fs_type], 0
     je .fs_fat32
     cmp byte [fs_type], 1
@@ -250,8 +281,7 @@ kernel_init:
     call tafas_init
     jmp kernel
     
-
-.check_file_system:
+check_file_system:
     pusha
     push ds
     push es
@@ -309,7 +339,19 @@ kernel_init:
     mov byte [fs_type], 2
     mov dword [var_type_out], 72
     call output
+    pop es
+    pop ds
+    popa
+    
+    mov ecx, 1000000
 
+.loop_err_poff:
+	cmp ecx, 0
+	je .loop_err_poff
+	dec ecx
+	call poweroff
+    ret
+    
 .cfs_done:
     pop es
     pop ds
@@ -350,7 +392,7 @@ kernel:
 
 .found:
     mov [active_mount], ecx        ; индекс слота
-    call .check_file_system
+    call check_file_system
     call .get_active_mount
     mov cl, [fs_type]
     mov [eax + mount_entry.fs_type], cl
@@ -428,7 +470,7 @@ kernel:
 	cmp byte [buffer_input], 111 ; o
 	je .open_compose
 	cmp byte [buffer_input], 100 ; d
-	je .delete_compose
+	je .d_compose
 	cmp byte [buffer_input], 103 ; g
 	je .go_compose
 	cmp byte [buffer_input], 105 ; i
@@ -468,6 +510,48 @@ kernel:
     je .new_compose
     jmp .unknown_command
 	
+.d_compose:
+    cmp byte [buffer_input + 2], 'l'
+    je .delete_compose
+    cmp byte [buffer_input + 2], 'a'
+    je .deamon_compose
+    jmp .unknown_command
+    
+.deamon_compose:
+    cmp byte [buffer_input + 15], 'l'
+    je .deamon_off_compose
+    cmp byte [buffer_input + 15], 'n'
+    je .deamon_on_compose
+    jmp .unknown_command
+    
+.deamon_on_compose:
+    push esi
+    push edi
+    push ecx
+    mov esi, buffer_input
+    mov edi, deamon_on_tafas_str
+    mov ecx, 15
+    repe cmpsb
+    pop ecx
+    pop edi
+    pop esi
+    je .deamon_tafas_on
+    jmp .unknown_command
+
+.deamon_off_compose:
+    push esi
+    push edi
+    push ecx
+    mov esi, buffer_input
+    mov edi, deamon_off_tafas_str
+    mov ecx, 16
+    repe cmpsb
+    pop ecx
+    pop edi
+    pop esi
+    je .deamon_tafas_off
+    jmp .unknown_command
+    
 .open_compose:
     push esi
     push edi
@@ -521,7 +605,7 @@ kernel:
     pop ecx
     pop edi
     pop esi
-    je .poweroff
+    je poweroff
     jmp .unknown_command
 
 .copy_compose:
@@ -692,43 +776,6 @@ kernel:
     je .execute
     jmp .unknown_command
     
-.poweroff:
-	call deamon
-    cli                     ; запретить прерывания
-
-    ; PM1a_CN
-    mov dx, [pm1a_port]
-    test dx, dx
-    jz .try_pm1b
-
-    in ax, dx               ; текущее значение
-    ; биты SLP_TYP (10-12) и SLP_EN (13)
-    and ax, ~((1 << 10) | (1 << 11) | (1 << 12) | (1 << 13))
-    ; SLP_TYPa и SLP_EN
-    movzx ecx, byte [slp_typa]
-    shl ecx, 10
-    or ax, cx
-    or ax, 0x2000 ; SLP_EN
-    out dx, ax
-
-.try_pm1b:
-    mov dx, [pm1b_port]
-    test dx, dx
-    jz .done_poweroff
-
-    in ax, dx
-    and ax, 0xFFFF
-    and ax, ~((1 << 10) | (1 << 11) | (1 << 12) | (1 << 13))
-    movzx ecx, byte [slp_typb]
-    shl ecx, 10
-    or ax, cx
-    or ax, 0x2000
-    out dx, ax
-
-.done_poweroff:
-    hlt
-    jmp .done_poweroff
-    
 .open:
 	mov edx, 2
 	call .take_inp
@@ -814,7 +861,7 @@ kernel:
     je .go_same_disk                 ; уже на нём
 
     mov ecx, eax
-    call set_active_mount            ; переключиться
+    ; call set_active_mount            ; переключиться TODO
     test eax, eax
     jz .go_no_mount
 
@@ -857,6 +904,14 @@ kernel:
 	mov dword [var_type_out], 2
     	call output
 	jmp .clear_and_ret
+	
+.deamon_tafas_on:
+	or byte [flags], 0x08
+	ret
+	
+.deamon_tafas_off:
+	and byte [flags], ~0x08
+	ret
 	
 .rename:
 	mov edx, 2
@@ -1010,12 +1065,12 @@ kernel:
 	
 .size_disk:
 	add ebx, 0x80
-	mov dl, ebx
+	mov dl, bl
 	sub ebx, 0x80
 	
 	call pm_to_rm
 	mov ah, 48h
-	mov si, buffer_size_disk
+	mov esi, buffer_size_disk
 	mov word [si], 30
 	int 13h
 	call rm_to_pm
@@ -1025,7 +1080,7 @@ kernel:
     mov edx, [buffer_size_disk + 18]
 	shld edx, eax, 9
 	shl  eax, 9
-	;TODO: вывод размера который в edx:eax ; переделать под протектед
+	;TODO: вывод размера который в edx:eax
     
 	inc ebx
 	jmp .size_disk
@@ -1041,14 +1096,14 @@ kernel:
 	ret
 
 .create_file_k:
-	mov size, 0
+	mov dword [size], 0
 	call create_file
 	ret
 
 .create_dir_k:
-	add rig, 0x10
+	add byte [rig], 0x10
 	call create_dir
-	mov rig, 0
+	mov byte [rig], 0
 	ret
 	
 .deamon_work:
@@ -1061,11 +1116,22 @@ acpi_init:
     ; Поиск RSDP
     mov esi, 0x000E0000
     mov ecx, 0x20000 / 16
+    
 .search_rsdp:
-    cmp dword [esi], 'RSD P'
+    ; первые 4 байта
+    cmp dword [esi], 'RSD '
+    jne .check_lower
+    ; следующие 4 байта
+    cmp dword [esi + 4], 'PTR '
     je .found_rsdp
-    cmp dword [esi], 'Rsd P'
+
+.check_lower:
+    cmp dword [esi], 'Rsd '
+    jne .not_found
+    cmp dword [esi + 4], 'ptr '
     je .found_rsdp
+
+.not_found:
     add esi, 16
     loop .search_rsdp
     jmp .fail_acpi
@@ -1172,6 +1238,7 @@ check_usb:
     ; в rm и ждать, пока callback не вернётся через rm_to_pm
     mov esi, RM_CALLBACK2
     call pm_to_rm
+    cli
 
     ; возврат в pm
     cmp byte [RM_CF], 0
@@ -1196,10 +1263,10 @@ int13_callback:
     xor ax, ax
     mov ds, ax
 
-    mov ax, RM_PARAMS / 16        ; ES:DI = 0x1204
+    mov ax, RM_PARAMS / 16
     mov es, ax
-    xor di, di
-    mov word [es:di], 26          ; размер буфера
+    mov di, RM_PARAMS & 0xF       ; = 4
+    mov word [es:di], 26
 
     mov dl, [RM_DRIVE]
     mov ah, 0x48
@@ -1681,7 +1748,6 @@ read_file_fd:
     cmp eax, edx
     jbe .sz_ok
     mov eax, edx
-    jmp .pop_ret
     
 .sz_ok:
     mov [read_remain], eax
@@ -1777,6 +1843,13 @@ read_file_fd:
     pop ebx
     ret
     
+.pop_ret:
+    pop ebp
+    pop edi
+    pop esi
+    pop ebx
+    ret
+    
 .ebadf:
     mov eax, -9
     pop ebp
@@ -1784,4 +1857,42 @@ read_file_fd:
     pop esi
     pop ebx
     ret
+
+poweroff:
+	call deamon
+    cli                     ; запретить прерывания
+
+    ; PM1a_CN
+    mov dx, [pm1a_port]
+    test dx, dx
+    jz .try_pm1b
+
+    in ax, dx               ; текущее значение
+    ; биты SLP_TYP (10-12) и SLP_EN (13)
+    and ax, ~((1 << 10) | (1 << 11) | (1 << 12) | (1 << 13))
+    ; SLP_TYPa и SLP_EN
+    movzx ecx, byte [slp_typa]
+    shl ecx, 10
+    or ax, cx
+    or ax, 0x2000 ; SLP_EN
+    out dx, ax
+
+.try_pm1b:
+    mov dx, [pm1b_port]
+    test dx, dx
+    jz .done_poweroff
+
+    in ax, dx
+    and ax, 0xFFFF
+    and ax, ~((1 << 10) | (1 << 11) | (1 << 12) | (1 << 13))
+    movzx ecx, byte [slp_typb]
+    shl ecx, 10
+    or ax, cx
+    or ax, 0x2000
+    out dx, ax
+
+.done_poweroff:
+    hlt
+    jmp .done_poweroff
+    
     

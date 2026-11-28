@@ -11,6 +11,19 @@ struc memtable_node
     .pad:        resb 3      ; 29 - выравнивание
 endstruc
 
+NODE_HDR             equ 32
+BPT_LEAF_SIZE        equ 4096
+BPT_INTERNAL_SIZE    equ 4536
+CLUSTER_SIZE         equ 4096
+FIRST_CLUSTER_OFFSET equ 0x1000
+
+; максимальное число ключей в одном узле
+BPT_M equ 254                            ; BPT_M = 2^n-1 либо менять xor esi, BPT_M
+BPT_CHILDREN equ 512
+; минимум
+BPT_MIN equ 155
+BPT_N_LVL equ 4
+
 ; лист B+ дерева
 struc bpt_leaf_node
 	.is_leaf:   resb 1              ; 0  флаг: 1 = лист
@@ -31,19 +44,6 @@ struc bpt_internal_node
 	.children:  resd BPT_CHILDREN   ; 8 + 8*BPT_M  дети [0 .. n_keys]
 endstruc
 
-NODE_HDR             equ 32
-BPT_LEAF_SIZE        equ 4096
-BPT_INTERNAL_SIZE    equ 4536
-CLUSTER_SIZE         equ 4096
-FIRST_CLUSTER_OFFSET equ 0x1000
-
-; максимальное число ключей в одном узле
-BPT_M equ 254                            ; BPT_M = 2^n-1 либо менять xor esi, BPT_M
-BPT_CHILDREN equ 512
-; минимум
-BPT_MIN equ 155
-BPT_N_LVL equ 4
-
 extern name
 extern ext
 extern output
@@ -59,7 +59,6 @@ extern tafas_part_start
 
 global BPT_M
 global buffer_name_deamon
-global buffer_ext_deamon
 
 global load_node
 global tafas_init
@@ -67,6 +66,10 @@ global tafas_init
 global tafas_lookup
 global tafas_read
 global tafas_load
+
+global take_adress_lsm
+global delete_lsm
+global new_record
 
 section .data
     current_id dd 1 ;текущий id lsm
@@ -76,7 +79,8 @@ section .data
     id_find_2 dq 1 ; 2 id конца 
     need_key dq 0  ; нужный ключ
     
-    heap_pos dd 0
+    heap_pos_lsm dd 0
+    heap_pos_bpt dd 0
     
     bpt_root     dd 0        ; указатель на корень B+ дерева
     tmp_val      dd 0        ; значение на время вставки
@@ -93,7 +97,8 @@ section .data
 	copy_new     dd 0
 
 section .bss
-    heap_start         resb 65536   ; пул памяти
+    heap_start_lsm         resb 0x640000   ; пул памяти
+    heap_start_bpt         resb 0x640000
     bpt_path           resd 16      ; путь от корня к листу
     bpt_depth          resd 1       ; текущая глубина
     buffer_name_deamon resb 11
@@ -112,16 +117,16 @@ tafas_init:
 ; Возвращает указатель в eax или 0 если место кончилось
 pool_alloc:
     push ebx
-    mov eax, [heap_pos]
+    mov eax, [heap_pos_lsm]
     test eax, eax
     jnz .have_pos
-    mov eax, heap_start
+    mov eax, heap_start_lsm
     
 .have_pos:
     lea ebx, [eax + NODE_HDR]
-    cmp ebx, heap_start + 65536
+    cmp ebx, heap_start_lsm + 0x640000
     ja .oom
-    mov [heap_pos], ebx
+    mov [heap_pos_lsm], ebx
     pop ebx
     ret
     
@@ -215,16 +220,16 @@ delete_lsm:
 ; Возвращает указатель в eax или 0 если место кончилось
 pool_alloc_bp:
     push ebx
-    mov eax, [heap_pos]
+    mov eax, [heap_pos_bpt]
     test eax, eax
     jnz .have_pos
-    mov eax, heap_start
+    mov eax, heap_start_bpt
     
 .have_pos:
-    lea ebx, [eax + 3732]
-    cmp ebx, heap_start + 65536
+    lea ebx, [eax + BPT_INTERNAL_SIZE]
+    cmp ebx, heap_start_bpt + 0x640000
     ja .oom
-    mov [heap_pos], ebx
+    mov [heap_pos_bpt], ebx
     pop ebx
     ret
     
@@ -245,7 +250,7 @@ bpt_alloc_leaf:
     call alloc_disk_cluster     ; -> eax = LBA
     pop edi
     test eax, eax
-    jz .have_pos
+    jz .oom
     mov [edi + bpt_leaf_node.disk_lba], eax
 
     ; обнулить узел и пометить как лист
@@ -257,9 +262,9 @@ bpt_alloc_leaf:
     
 .have_pos:
     lea ebx, [eax + BPT_LEAF_SIZE]
-    cmp ebx, heap_start + 65536
+    cmp ebx, heap_start_bpt + 0x640000
     ja .oom
-    mov [heap_pos], ebx
+    mov [heap_pos_bpt], ebx
     ret
     
 .oom:
@@ -268,16 +273,16 @@ bpt_alloc_leaf:
 
 bpt_alloc_internal:
     push ebx
-    mov eax, [heap_pos]
+    mov eax, [heap_pos_bpt]
     test eax, eax
     jnz .have_pos
-    mov eax, heap_start
+    mov eax, heap_start_bpt
     
 .have_pos:
     lea ebx, [eax + BPT_INTERNAL_SIZE]
-    cmp ebx, heap_start + 65536
+    cmp ebx, heap_start_bpt + 0x640000
     ja .oom
-    mov [heap_pos], ebx
+    mov [heap_pos_bpt], ebx
     pop ebx
     ret
     
@@ -1057,11 +1062,11 @@ store_node:
 alloc_disk_cluster:
 	cld
 	mov [cluster_high], 0
-	mov [cluster_low], 0
-	mov eax, 0
+	mov dword [cluster_low], FIRST_CLUSTER_OFFSET / 512
 	mov edi, cluster_buffer
 
 .loop:
+	xor eax, eax
 	call read_sector_lba48
 	mov ecx, 128
 	repe scasd
@@ -1151,8 +1156,8 @@ tafas_lookup:
 
 ; линейный скан LSM 
 .search:
-    mov esi, heap_start
-    mov edi, [heap_pos]
+    mov esi, heap_start_lsm
+    mov edi, [heap_pos_lsm]
     
 .scan:
     cmp esi, edi
@@ -1253,13 +1258,15 @@ tafas_read:
     pop ebx
     ret
     
-; загрузка LSM с диска: tafas_part_start -> heap_start
+; загрузка LSM с диска: tafas_part_start -> heap_start_lsm
 tafas_load:
     pushad
 
     mov eax, [tafas_part_start]
     test eax, eax
     jz .ld_done
+    
+    xor ebp, ebp
 
     ; суперблок
     mov [cluster_low], eax
@@ -1278,13 +1285,14 @@ tafas_load:
     cmp eax, (65536 / NODE_HDR)
     jbe .cnt_ok
     mov eax, (65536 / NODE_HDR)
+    
 .cnt_ok:
     mov ebp, eax
 
     mov eax, [tafas_part_start]
     inc eax
     mov ebx, eax                    ; текущий LBA
-    mov edi, heap_start
+    mov edi, heap_start_lsm
 
     mov ecx, ebp
     shl ecx, 5
@@ -1311,11 +1319,11 @@ tafas_load:
 .ld_done:
     mov eax, ebp
     shl eax, 5
-    add eax, heap_start
-    mov [heap_pos], eax
+    add eax, heap_start_lsm
+    mov [heap_pos_lsm], eax
 
-    mov esi, heap_start
-    mov edi, [heap_pos]
+    mov esi, heap_start_lsm
+    mov edi, [heap_pos_lsm]
     mov edx, 1
     
 .id_scan:
