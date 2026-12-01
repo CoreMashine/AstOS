@@ -1,13 +1,14 @@
 # Сборка
-nasm -f elf32 AstOS_kernel.asm -o kernel.o && nasm -f elf32 IO.asm -o io.o && nasm -f elf32 fat32.asm -o fat32.o && nasm -f elf32 tafas.asm -o tafas.o && nasm -f elf32 syscall.asm -o syscall.o && nasm -f elf32 lsm_to_bp_deamon.asm -o lsm_to_bp_deamon.o && ld -m elf_i386 -T linker.ld kernel.o io.o fat32.o tafas.o syscall.o lsm_to_bp_deamon.o -o AstOS.elf
+nasm -f elf32 AstOS_kernel.asm -o kernel.o && nasm -f elf32 IO.asm -o io.o && nasm -f elf32 fat32.asm -o fat32.o && nasm -f elf32 tafas.asm -o tafas.o && nasm -f elf32 syscall.asm -o syscall.o && nasm -f elf32 lsm_to_bp_deamon.asm -o lsm_to_bp_deamon.o && nasm -f elf32 text_editor.asm -o text_editor.o && ld -m elf_i386 -T linker.ld kernel.o io.o fat32.o tafas.o syscall.o lsm_to_bp_deamon.o text_editor.o -o AstOS.elf
 
 # Образ
 rm -f disk.img
 dd if=/dev/zero of=disk.img bs=1M count=64
-parted disk.img mklabel msdos
-parted disk.img mkpart primary fat32 1MiB 33MiB
-parted disk.img mkpart primary 33MiB 100%
-parted disk.img set 2 type 0xAA
+
+sudo parted -s -a optimal disk.img mklabel msdos
+sudo parted -s -a optimal disk.img mkpart primary fat32 1MiB 33MiB
+sudo parted -s -a optimal disk.img mkpart primary 33MiB 100%
+printf '\xaa' | sudo dd of=disk.img bs=1 seek=466 conv=notrunc
 
 sudo losetup -P /dev/loop0 disk.img
 sudo mkfs.fat -F 32 /dev/loop0p1
