@@ -7,168 +7,328 @@ global write_sector_lba48
 global cluster_low
 global cluster_high
 global print_char
+global color
+global print_dec32
+global ctrl_flag
 
-extern keyboad_input ;нажатая клавиша
+global cursor_pos
+global cursor_init
+
+extern keyboard_input ;нажатая клавиша
 extern var_type_out
 
 VIDEO_MEM equ 0xB8000        ; Начало видеопамяти
 ROW_SIZE equ 160             ; Байт в одной строке (80 символов * 2 байта)
-WHITE_BLACK equ 0x07         ; Цвет: белый текст на чёрном фоне
 
 section .data
+	color db 1         ; Цвет: белый текст на чёрном фоне
+	ctrl_flag db 0
+	e0_flag db 0
+	scan_code db 0
 
-cluster_high dd 0
-cluster_low dd 0
-    
-; СИСТЕМНЫЕ СООБЩЕНИЯ
-msg_hello db "AstOS. Добро пожаловать. help для помощи.",0 ;1
-msg_help db "open {имя файла} - открыть файл",10,"delete {имя} - удалить",10,"perm {имя файла} {право} - изменить права (na/ro/rw/x/all/rx)",10,"go {путь} - перейти в папку",10,"info - структура активной директории",10,"new {имя файла} - создать файл",10,"rename {имя} {новое имя}",10,"newdir {имя папки} - создать папку",10,"help - справка",10,"path - текущий абсолютный путь",10,"copy {абсолютный путь к файлу} {абсолютный путь перемещения} - копирование",10,"move {абсолютный путь к файлу} {абсолютный путь перемещения} - перенос",10,"clear - отчистка экрана",10,"poweroff - выключение",10,"mount {устройство} {точка монтирования} - подключение диска/другого раздела",10,"df - свободное место на дисках",10,"umount {точка монтирования} - отключение диска",10,"find {имя} - поиск файлов по имени",10,"execute {имя} - выполнение исполняемого файла",10,"deamon_tafas_on - включить демон перевода в TAFAS",10,"deamon_tafas_off - включить демон перевода в TAFAS",0 ;2
-msg_goodbye db "До свидания.",0 ;3
+	cluster_high dd 0
+	cluster_low dd 0
+		
+		
+	; СИСТЕМНЫЕ СООБЩЕНИЯ
+	msg_hello db "AstOS. Welcome. Type 'help' for assistance.",10, 0 ;1
+	msg_help db "open {filename} - open file",10,"delete {name} - delete",10,"perm {filename} {rights} - change permissions (na/ro/rw/x/all/rx)",10,"go {path} - change directory",10,"info - list active directory structure",10,"new {filename} - create file",10,"rename {name} {new_name}",10,"newdir {dirname} - create directory",10,"help - show help",10,"path - show current absolute path",10,"copy {src_path} {dst_path} - copy file",10,"move {src_path} {dst_path} - move file",10,"clear - clear screen",10,"poweroff - shutdown system",10,"mount {device} {mount_point} - mount disk/partition",10,"listdisk - list of disks",10,"umount {mount_point} - unmount disk",10,"find {name} - search files by name",10,"execute {name} - run executable",10,"color {number} - set color of text",10,"deamon-tafas-on - enable TAFAS translation daemon",10,"deamon-tafas-off - disable TAFAS translation daemon",10, 0 ;2
+	msg_goodbye db "Goodbye.",10, 0 ;3
 
-; Ошибки
-msg_error_file_not_found db "Файл не найден.",0 ;4
-msg_error_permission_denied db "Отказано в доступе.",0 ;5
-msg_error_invalid_command db "Неизвестная команда. Введите help для списка.",0 ;6
-msg_error_invalid_args db "Неверное количество или формат аргументов.",0 ;7
-msg_error_not_dir db "Указанный путь не является папкой.",0 ;8
-msg_error_already_exists db "Объект с таким именем уже существует.",0 ;9
-msg_error_is_dir db "Это папка, а не файл.",0 ;10
-msg_error_not_empty db "Папка не пуста, удаление невозможно.",0 ;11
+	; Ошибки
+	msg_error_file_not_found db "File not found.",10, 0 ;4
+	msg_error_permission_denied db "Access denied.",10, 0 ;5
+	msg_error_invalid_command db "Unknown command. Type 'help' for list.",10, 0 ;6
+	msg_error_invalid_args db "Invalid number or format of arguments.",10, 0 ;7
+	msg_error_not_dir db "Specified path is not a directory.",10, 0 ;8
+	msg_error_already_exists db "Object with this name already exists.",10, 0 ;9
+	msg_error_is_dir db "This is a directory, not a file.",10, 0 ;10
+	msg_error_not_empty db "Directory is not empty, cannot delete.",10, 0 ;11
 
-; Запросы и приглашения
-msg_prompt db "AstOS> ",0 ;12
-msg_confirm_delete db "Удалить '",0 ;13
-msg_confirm_yesno db "'? (y/n): ",0 ;14
-msg_enter_new_name db "Введите новое имя: ",0 ;15
-msg_enter_perms db "Введите права (na/ro/rw/x/all/rx): ",0 ;16
+	; Запросы и приглашения
+	msg_prompt db "AstOS> ",0 ;12
+	msg_confirm_delete db "Delete '",0 ;13
+	msg_confirm_yesno db "'? (y/n): ",0 ;14
+	msg_enter_new_name db "Enter new name: ",0 ;15
+	msg_enter_perms db "Enter permissions (na/ro/rw/x/all/rx): ",0 ;16
 
-; Успешные операции
-msg_file_created db "Файл успешно создан.",0 ;17
-msg_dir_created db "Папка успешно создана.",0 ;18
-msg_file_deleted db "Объект удалён.",0 ;19
-msg_renamed db "Переименование выполнено.",0 ;20
-msg_perms_changed db "Права доступа изменены.",0 ;21
-msg_dir_changed db "Текущая папка изменена.",0 ;22
+	; Успешные операции
+	msg_file_created db "File created successfully.",10, 0 ;17
+	msg_dir_created db "Directory created successfully.",10, 0 ;18
+	msg_file_deleted db "Object deleted.",10, 0 ;19
+	msg_renamed db "Renaming completed.",10, 0 ;20
+	msg_perms_changed db "Permissions changed.",10, 0 ;21
+	msg_dir_changed db "Current directory changed.",10, 0 ;22
 
-; Информационные
-msg_current_dir db "Текущая папка: ",0 ;23
-msg_dir_info_header db "Содержимое активной директории:",10,"  Имя          Тип    Права",10,"  ---------------------------",0 ;24
-msg_file_entry db "  ",0 ;25
-msg_dir_entry db "  ",0 ;26
-msg_unknown db "???",0 ;27
+	; Информационные
+	msg_current_dir db "Current directory: ",0 ;23
+	msg_dir_info_header db "Active directory contents:",10,"  Name         Type   Rights",10,"  ---------------------------",10, 0 ;24
+	msg_file_entry db "  ",0 ;25
+	msg_dir_entry db "  ",0 ;26
+	msg_unknown db "???",0 ;27
 
-; Форматы прав
-msg_perm_na db "na",0 ;28
-msg_perm_ro db "ro",0 ;29
-msg_perm_rw db "rw",0 ;30
-msg_perm_x  db "x",0 ;31
-msg_perm_all db "all",0 ;32
-msg_perm_rx db "rx",0 ;33
+	; Форматы прав
+	msg_perm_na db "na",0 ;28
+	msg_perm_ro db "ro",0 ;29
+	msg_perm_rw db "rw",0 ;30
+	msg_perm_x  db "x",0 ;31
+	msg_perm_all db "all",0 ;32
+	msg_perm_rx db "rx",0 ;33
 
-; Дополнительные системные сообщения
-msg_version db "AstOS v1.0",0 ;34
-msg_confirm_exit db "Выйти из оболочки? (y/n): ",0 ;35
-msg_error_memory db "Недостаточно памяти для выполнения операции.",0 ;36
-msg_error_disk db "Ошибка ввода-вывода при обращении к диску.",0 ;37
-msg_error_invalid_perm db "Недопустимый формат прав. Используйте: na, ro, rw, x, all, rx",0 ;38
-msg_error_name_too_long db "Имя файла или папки слишком длинное (макс. 255 символов).",0 ;39
-msg_error_general db "Невозможно выполнить операцию. Проверьте параметры.",0 ;40
-msg_error_locked db "Файл заблокирован другим процессом.",0 ;41
-msg_error_buffer_overflow db "Переполнение буфера ввода.",0 ;42
-msg_error_file_open db "Не удалось открыть файл (возможно, он повреждён).",0 ;43
+	; Дополнительные системные сообщения
+	msg_version db "AstOS v1.0",10, 0 ;34
+	msg_confirm_exit db "Exit shell? (y/n): ",0 ;35
+	msg_error_memory db "Not enough memory to perform operation.",10, 0 ;36
+	msg_error_disk db "I/O error accessing disk.",10, 0 ;37
+	msg_error_invalid_perm db "Invalid permission format. Use: na, ro, rw, x, all, rx",10, 0 ;38
+	msg_error_name_too_long db "File or directory name too long (max 255 chars).",10, 0 ;39
+	msg_error_general db "Cannot perform operation. Check parameters.",10, 0 ;40
+	msg_error_locked db "File locked by another process.",10, 0 ;41
+	msg_error_buffer_overflow db "Input buffer overflow.",10, 0 ;42
+	msg_error_file_open db "Failed to open file (possibly corrupted).",10, 0 ;43
 
-; Дополнительные информационные
-msg_loading db "Загрузка AstOS...",0 ;44
-msg_ready db "Система готова к работе.",0 ;45
-msg_operation_cancelled db "Операция отменена.",0 ;46
-msg_enter_filename db "Введите имя файла: ",0 ;47
-msg_enter_path db "Введите путь: ",0 ;48
+	; Дополнительные информационные
+	msg_loading db "Loading AstOS...",10, 0 ;44
+	msg_ready db "System ready.",10, 0 ;45
+	msg_operation_cancelled db "Operation cancelled.",10, 0 ;46
+	msg_enter_filename db "Enter filename: ",0 ;47
+	msg_enter_path db "Enter path: ",0 ;48
 
-; Разное
-msg_no_files db "Папка пуста.",0 ;49
+	; Разное
+	msg_no_files db "Directory is empty.",10, 0 ;49
 
-; СООБЩЕНИЯ ДЛЯ ДОПОЛНИТЕЛЬНЫХ КОМАНД
+	; СООБЩЕНИЯ ДЛЯ ДОПОЛНИТЕЛЬНЫХ КОМАНД
 
-; PATH
-msg_path_info db "Текущий абсолютный путь: ",0 ;50
-msg_path_error db "Ошибка получения пути.",0 ;51
+	; PATH
+	msg_path_info db "Current absolute path: ",0 ;50
+	msg_path_error db "Error getting path.",10, 0 ;51
 
-; COPY
-msg_copy_success db "Файл скопирован.",0 ;52
-msg_copy_dir_success db "Папка скопирована рекурсивно.",0 ;53
-msg_copy_error_source db "Источник не найден или недоступен.",0 ;54
-msg_copy_error_dest db "Невозможно создать файл в указанном месте.",0 ;55
-msg_copy_overwrite db "Файл назначения уже существует. Перезаписать? (y/n): ",0 ;56
-msg_copy_same db "Источник и назначение совпадают.",0 ;57
-msg_copy_self db "Нельзя скопировать папку саму в себя.",0 ;58
+	; COPY
+	msg_copy_success db "File copied.",10, 0 ;52
+	msg_copy_dir_success db "Directory copied recursively.",10, 0 ;53
+	msg_copy_error_source db "Source not found or inaccessible.",10, 0 ;54
+	msg_copy_error_dest db "Cannot create file at destination.",10, 0 ;55
+	msg_copy_overwrite db "Destination file already exists. Overwrite? (y/n): ",0 ;56
+	msg_copy_same db "Source and destination are the same.",10, 0 ;57
+	msg_copy_self db "Cannot copy directory into itself.",10, 0 ;58
 
-; MOVE
-msg_move_success db "Файл перемещён.",0 ;59
-msg_move_dir_success db "Папка перемещена.",0 ;60
-msg_move_error_source db "Исходный объект не найден.",0 ;61
-msg_move_error_dest db "Невозможно переместить в указанное место.",0 ;62
-msg_move_same db "Источник и назначение совпадают.",0 ;63
+	; MOVE
+	msg_move_success db "File moved.",10, 0 ;59
+	msg_move_dir_success db "Directory moved.",10, 0 ;60
+	msg_move_error_source db "Source object not found.",10, 0 ;61
+	msg_move_error_dest db "Cannot move to specified location.",10, 0 ;62
+	msg_move_same db "Source and destination are the same.",10, 0 ;63
 
-; POWEROFF
-msg_poweroff_confirm db "Вы действительно хотите выключить систему? (y/n): ",0 ;64
-msg_poweroff_abort db "Выключение отменено.",0 ;65
-msg_poweroff_start db "Система выключается...",0 ;66
-msg_poweroff_error db "Не удалось выключить систему.",0 ;67
+	; POWEROFF
+	msg_poweroff_confirm db "Really shutdown system? (y/n): ",0 ;64
+	msg_poweroff_abort db "Shutdown cancelled.",10, 0 ;65
+	msg_poweroff_start db "System shutting down...",10, 0 ;66
+	msg_poweroff_error db "Failed to shutdown system.",10, 0 ;67
 
-; MOUNT
-msg_mount_success db "Устройство смонтировано в ",0 ;68
-msg_mount_device_not_found db "Устройство не найдено.",0 ;69
-msg_mount_point_invalid db "Точка монтирования не существует или не является папкой.",0 ;70
-msg_mount_point_busy db "Точка монтирования уже используется.",0 ;71
-msg_mount_error db "Ошибка монтирования: неподдерживаемая файловая система или отсутствие прав.",0 ;72
+	; MOUNT
+	msg_mount_success db "Device mounted at ",0 ;68
+	msg_mount_device_not_found db "Device not found.",10, 0 ;69
+	msg_mount_point_invalid db "Mount point does not exist or is not a directory.",10, 0 ;70
+	msg_mount_point_busy db "Mount point is already in use.",10, 0 ;71
+	msg_mount_error db "Mount error: unsupported filesystem or no permissions.",10, 0 ;72
 
-; DF
-msg_df_header db "Диск        Всего    Свободно    Занято   Использовано",10,
-               db "---------- -------- ---------- -------- -----------",0 ;73
-msg_df_line db "  ",0 ;74
-msg_df_error db "Не удалось получить информацию о дисках.",0 ;75
+	; DF
+	msg_df_header db "Disk        Total    Free      Used     Usage",10,
+		           db "---------- -------- ---------- -------- -----------",10, 0 ;73
+	msg_df_line db "  ",0 ;74
+	msg_df_error db "Failed to get disk information.",10, 0 ;75
 
-; UMOUNT
-msg_umount_success db "Точка монтирования отключена.",0 ;76
-msg_umount_not_mounted db "Указанная точка не смонтирована.",0 ;77
-msg_umount_busy db "Устройство занято (открытые файлы или процессы).",0 ;78
-msg_umount_error db "Ошибка отключения: недостаточно прав.",0 ;79
+	; UMOUNT
+	msg_umount_success db "Mount point unmounted.",10, 0 ;76
+	msg_umount_not_mounted db "Specified point is not mounted.",10, 0 ;77
+	msg_umount_busy db "Device busy (open files or processes).",10, 0 ;78
+	msg_umount_error db "Unmount error: insufficient permissions.",10, 0 ;79
 
-; FIND
-msg_find_header db "Результаты поиска по имени '",0 ;80
-msg_find_none db "Ничего не найдено.",0 ;81
-msg_find_line db "  ",0 ;82
-msg_find_error_invalid_path db "Указанная директория не существует.",0 ;83
-msg_find_error_permission db "Нет прав для поиска в этой папке.",0 ;84
+	; FIND
+	msg_find_header db "Search results for '",0 ;80
+	msg_find_none db "Nothing found.",10, 0 ;81
+	msg_find_line db "  ",0 ;82
+	msg_find_error_invalid_path db "Specified directory does not exist.",10, 0 ;83
+	msg_find_error_permission db "No permission to search in this directory.",10, 0 ;84
 
-; ДОПОЛНИТЕЛЬНЫЕ ОБЩИЕ
-msg_operation_canceled db "Операция отменена пользователем.",0 ;85
-msg_out_of_memory db "Недостаточно памяти для выполнения операции.",0 ;86
-msg_invalid_absolute_path db "Требуется абсолютный путь.",0 ;87
-msg_not_implemented db "Функция ещё не реализована.",0 ;88
+	; ДОПОЛНИТЕЛЬНЫЕ ОБЩИЕ
+	msg_operation_canceled db "Operation cancelled by user.",10, 0 ;85
+	msg_out_of_memory db "Not enough memory to perform operation.",10, 0 ;86
+	msg_invalid_absolute_path db "Absolute path required.",10, 0 ;87
+	msg_not_implemented db "Function not yet implemented.",10, 0 ;88
 
-; КРИТИЧЕСКИЕ ОШИБКИ
-msg_boot_sector_error     db "Загрузочный сектор повреждён или отсутствует.",0 ;89
-msg_kernel_not_found      db "Kernel panic: ядро не загружено.",0 ;90
-msg_init_not_found        db "Системный процесс init не запущен.",0 ;91
-msg_config_corrupted      db "Конфигурационные файлы /etc повреждены.",0 ;92
-msg_fstab_error           db "Ошибка в таблице файловых систем (fstab).",0 ;93
-msg_root_fs_missing       db "Корневой раздел не обнаружен.",0 ;94
-msg_root_fs_corrupted     db "Файловая система корневого раздела повреждена.",0 ;95
-msg_disk_full_error       db "Системный диск полностью заполнен.",0 ;96
-msg_boot_after_delete     db "Критические системные каталоги удалены.",0 ;97
-msg_boot_after_perm_change db "Нарушены права доступа к системным объектам.",0 ;98
-msg_bootloader_error      db "Ошибка выполнения загрузчика (второй этап).",0 ;99
-msg_hardware_error        db "Сбой оборудования (RAM, CPU или материнская плата).",0 ;100
-msg_dma_error             db "Ошибка прямого доступа к памяти (DMA).",0 ;101
-msg_safe_mode_prompt      db "Загрузка в безопасном режиме, функционал ограничен.",0 ;102
-msg_recovery_available_now db "Доступны процедуры восстановления системы.",0 ;103
-msg_fatal_error           db "Неустранимая ошибка, дальнейшая работа невозможна.",0 ;104
-msg_panic                 db "Kernel panic – критический сбой ядра.",0 ;105
-msg_gpf_error             db "Общая защитная ошибка (General Protection Fault).",0 ;106
+	; КРИТИЧЕСКИЕ ОШИБКИ
+	msg_boot_sector_error     db "Boot sector corrupted or missing.",10, 0 ;89
+	msg_kernel_not_found      db "Kernel panic: kernel not loaded.",10, 0 ;90
+	msg_init_not_found        db "System process init not started.",10, 0 ;91
+	msg_config_corrupted      db "Configuration files /etc corrupted.",10, 0 ;92
+	msg_fstab_error           db "Error in filesystem table (fstab).",10, 0 ;93
+	msg_root_fs_missing       db "Root partition not detected.",10, 0 ;94
+	msg_root_fs_corrupted     db "Root partition filesystem corrupted.",10, 0 ;95
+	msg_disk_full_error       db "System disk is full.",10, 0 ;96
+	msg_boot_after_delete     db "Critical system directories deleted.",10, 0 ;97
+	msg_boot_after_perm_change db "System object permissions violated.",10, 0 ;98
+	msg_bootloader_error      db "Bootloader execution error (stage 2).",10, 0 ;99
+	msg_hardware_error        db "Hardware failure (RAM, CPU or motherboard).",10, 0 ;100
+	msg_dma_error             db "Direct Memory Access (DMA) error.",10, 0 ;101
+	msg_safe_mode_prompt      db "Booting in safe mode, functionality limited.",10, 0 ;102
+	msg_recovery_available_now db "System recovery procedures available.",10, 0 ;103
+	msg_fatal_error           db "Fatal error, further operation impossible.",10, 0 ;104
+	msg_panic                 db "Kernel panic – critical system failure.",10, 0 ;105
+	msg_gpf_error             db "General Protection Fault.",10, 0, 0 ;106
 
-msg_enter db 10,0
-msg_backspace db 1,0
+	msg_enter db 10,0
+	msg_backspace db 1,0
+
+; ; СИСТЕМНЫЕ СООБЩЕНИЯ
+; msg_hello db "AstOS. Добро пожаловать. help для помощи.",0 ;1
+; msg_help db "open {имя файла} - открыть файл",10,"delete {имя} - удалить",10,"perm {имя файла} {право} - изменить права (na/ro/rw/x/all/rx)",10,"go {путь} - перейти в папку",10,"info - структура активной директории",10,"new {имя файла} - создать файл",10,"rename {имя} {новое имя}",10,"newdir {имя папки} - создать папку",10,"help - справка",10,"path - текущий абсолютный путь",10,"copy {абсолютный путь к файлу} {абсолютный путь перемещения} - копирование",10,"move {абсолютный путь к файлу} {абсолютный путь перемещения} - перенос",10,"clear - отчистка экрана",10,"poweroff - выключение",10,"mount {устройство} {точка монтирования} - подключение диска/другого раздела",10,"listdisk - список дисков",10,"umount {точка монтирования} - отключение диска",10,"find {имя} - поиск файлов по имени",10,"execute {имя} - выполнение исполняемого файла",10,"deamon_tafas_on - включить демон перевода в TAFAS",10,"deamon_tafas_off - включить демон перевода в TAFAS",0 ;2
+; msg_goodbye db "До свидания.",0 ;3
+; 
+; ; Ошибки
+; msg_error_file_not_found db "Файл не найден.",0 ;4
+; msg_error_permission_denied db "Отказано в доступе.",0 ;5
+; msg_error_invalid_command db "Неизвестная команда. Введите help для списка.",0 ;6
+; msg_error_invalid_args db "Неверное количество или формат аргументов.",0 ;7
+; msg_error_not_dir db "Указанный путь не является папкой.",0 ;8
+; msg_error_already_exists db "Объект с таким именем уже существует.",0 ;9
+; msg_error_is_dir db "Это папка, а не файл.",0 ;10
+; msg_error_not_empty db "Папка не пуста, удаление невозможно.",0 ;11
+; 
+; ; Запросы и приглашения
+; msg_prompt db "AstOS> ",0 ;12
+; msg_confirm_delete db "Удалить '",0 ;13
+; msg_confirm_yesno db "'? (y/n): ",0 ;14
+; msg_enter_new_name db "Введите новое имя: ",0 ;15
+; msg_enter_perms db "Введите права (na/ro/rw/x/all/rx): ",0 ;16
+; 
+; ; Успешные операции
+; msg_file_created db "Файл успешно создан.",0 ;17
+; msg_dir_created db "Папка успешно создана.",0 ;18
+; msg_file_deleted db "Объект удалён.",0 ;19
+; msg_renamed db "Переименование выполнено.",0 ;20
+; msg_perms_changed db "Права доступа изменены.",0 ;21
+; msg_dir_changed db "Текущая папка изменена.",0 ;22
+; 
+; ; Информационные
+; msg_current_dir db "Текущая папка: ",0 ;23
+; msg_dir_info_header db "Содержимое активной директории:",10,"  Имя          Тип    Права",10,"  ---------------------------",0 ;24
+; msg_file_entry db "  ",0 ;25
+; msg_dir_entry db "  ",0 ;26
+; msg_unknown db "???",0 ;27
+; 
+; ; Форматы прав
+; msg_perm_na db "na",0 ;28
+; msg_perm_ro db "ro",0 ;29
+; msg_perm_rw db "rw",0 ;30
+; msg_perm_x  db "x",0 ;31
+; msg_perm_all db "all",0 ;32
+; msg_perm_rx db "rx",0 ;33
+; 
+; ; Дополнительные системные сообщения
+; msg_version db "AstOS v1.0",0 ;34
+; msg_confirm_exit db "Выйти из оболочки? (y/n): ",0 ;35
+; msg_error_memory db "Недостаточно памяти для выполнения операции.",0 ;36
+; msg_error_disk db "Ошибка ввода-вывода при обращении к диску.",0 ;37
+; msg_error_invalid_perm db "Недопустимый формат прав. Используйте: na, ro, rw, x, all, rx",0 ;38
+; msg_error_name_too_long db "Имя файла или папки слишком длинное (макс. 255 символов).",0 ;39
+; msg_error_general db "Невозможно выполнить операцию. Проверьте параметры.",0 ;40
+; msg_error_locked db "Файл заблокирован другим процессом.",0 ;41
+; msg_error_buffer_overflow db "Переполнение буфера ввода.",0 ;42
+; msg_error_file_open db "Не удалось открыть файл (возможно, он повреждён).",0 ;43
+; 
+; ; Дополнительные информационные
+; msg_loading db "Загрузка AstOS...",0 ;44
+; msg_ready db "Система готова к работе.",0 ;45
+; msg_operation_cancelled db "Операция отменена.",0 ;46
+; msg_enter_filename db "Введите имя файла: ",0 ;47
+; msg_enter_path db "Введите путь: ",0 ;48
+; 
+; ; Разное
+; msg_no_files db "Папка пуста.",0 ;49
+; 
+; ; СООБЩЕНИЯ ДЛЯ ДОПОЛНИТЕЛЬНЫХ КОМАНД
+; 
+; ; PATH
+; msg_path_info db "Текущий абсолютный путь: ",0 ;50
+; msg_path_error db "Ошибка получения пути.",0 ;51
+; 
+; ; COPY
+; msg_copy_success db "Файл скопирован.",0 ;52
+; msg_copy_dir_success db "Папка скопирована рекурсивно.",0 ;53
+; msg_copy_error_source db "Источник не найден или недоступен.",0 ;54
+; msg_copy_error_dest db "Невозможно создать файл в указанном месте.",0 ;55
+; msg_copy_overwrite db "Файл назначения уже существует. Перезаписать? (y/n): ",0 ;56
+; msg_copy_same db "Источник и назначение совпадают.",0 ;57
+; msg_copy_self db "Нельзя скопировать папку саму в себя.",0 ;58
+; 
+; ; MOVE
+; msg_move_success db "Файл перемещён.",0 ;59
+; msg_move_dir_success db "Папка перемещена.",0 ;60
+; msg_move_error_source db "Исходный объект не найден.",0 ;61
+; msg_move_error_dest db "Невозможно переместить в указанное место.",0 ;62
+; msg_move_same db "Источник и назначение совпадают.",0 ;63
+; 
+; ; POWEROFF
+; msg_poweroff_confirm db "Вы действительно хотите выключить систему? (y/n): ",0 ;64
+; msg_poweroff_abort db "Выключение отменено.",0 ;65
+; msg_poweroff_start db "Система выключается...",0 ;66
+; msg_poweroff_error db "Не удалось выключить систему.",0 ;67
+; 
+; ; MOUNT
+; msg_mount_success db "Устройство смонтировано в ",0 ;68
+; msg_mount_device_not_found db "Устройство не найдено.",0 ;69
+; msg_mount_point_invalid db "Точка монтирования не существует или не является папкой.",0 ;70
+; msg_mount_point_busy db "Точка монтирования уже используется.",0 ;71
+; msg_mount_error db "Ошибка монтирования: неподдерживаемая файловая система или отсутствие прав.",0 ;72
+; 
+; ; DF
+; msg_df_header db "Диск        Всего    Свободно    Занято   Использовано",10,
+;                db "---------- -------- ---------- -------- -----------",0 ;73
+; msg_df_line db "  ",0 ;74
+; msg_df_error db "Не удалось получить информацию о дисках.",0 ;75
+; 
+; ; UMOUNT
+; msg_umount_success db "Точка монтирования отключена.",0 ;76
+; msg_umount_not_mounted db "Указанная точка не смонтирована.",0 ;77
+; msg_umount_busy db "Устройство занято (открытые файлы или процессы).",0 ;78
+; msg_umount_error db "Ошибка отключения: недостаточно прав.",0 ;79
+; 
+; ; FIND
+; msg_find_header db "Результаты поиска по имени '",0 ;80
+; msg_find_none db "Ничего не найдено.",0 ;81
+; msg_find_line db "  ",0 ;82
+; msg_find_error_invalid_path db "Указанная директория не существует.",0 ;83
+; msg_find_error_permission db "Нет прав для поиска в этой папке.",0 ;84
+; 
+; ; ДОПОЛНИТЕЛЬНЫЕ ОБЩИЕ
+; msg_operation_canceled db "Операция отменена пользователем.",0 ;85
+; msg_out_of_memory db "Недостаточно памяти для выполнения операции.",0 ;86
+; msg_invalid_absolute_path db "Требуется абсолютный путь.",0 ;87
+; msg_not_implemented db "Функция ещё не реализована.",0 ;88
+; 
+; ; КРИТИЧЕСКИЕ ОШИБКИ
+; msg_boot_sector_error     db "Загрузочный сектор повреждён или отсутствует.",0 ;89
+; msg_kernel_not_found      db "Kernel panic: ядро не загружено.",0 ;90
+; msg_init_not_found        db "Системный процесс init не запущен.",0 ;91
+; msg_config_corrupted      db "Конфигурационные файлы /etc повреждены.",0 ;92
+; msg_fstab_error           db "Ошибка в таблице файловых систем (fstab).",0 ;93
+; msg_root_fs_missing       db "Корневой раздел не обнаружен.",0 ;94
+; msg_root_fs_corrupted     db "Файловая система корневого раздела повреждена.",0 ;95
+; msg_disk_full_error       db "Системный диск полностью заполнен.",0 ;96
+; msg_boot_after_delete     db "Критические системные каталоги удалены.",0 ;97
+; msg_boot_after_perm_change db "Нарушены права доступа к системным объектам.",0 ;98
+; msg_bootloader_error      db "Ошибка выполнения загрузчика (второй этап).",0 ;99
+; msg_hardware_error        db "Сбой оборудования (RAM, CPU или материнская плата).",0 ;100
+; msg_dma_error             db "Ошибка прямого доступа к памяти (DMA).",0 ;101
+; msg_safe_mode_prompt      db "Загрузка в безопасном режиме, функционал ограничен.",0 ;102
+; msg_recovery_available_now db "Доступны процедуры восстановления системы.",0 ;103
+; msg_fatal_error           db "Неустранимая ошибка, дальнейшая работа невозможна.",0 ;104
+; msg_panic                 db "Kernel panic – критический сбой ядра.",0 ;105
+; msg_gpf_error             db "Общая защитная ошибка (General Protection Fault).",0 ;106
+
+;msg_enter db 10,0
+;msg_backspace db 1,0
 
 ; ====== ТАБЛИЦА УКАЗАТЕЛЕЙ ======
 msg_table dd 0              ; 0 - заглушка
@@ -282,6 +442,11 @@ msg_table dd 0              ; 0 - заглушка
           dd msg_backspace ; 1 (108)
  
 section .bss
+    cursor_pos   resd 1    ; текущая позиция курсора в видеопамяти
+    saved_char   resb 1    ; символ, который был под курсором
+    saved_attr   resb 1    ; атрибут (цвет), который был под курсором
+    cursor_init  resb 1    ; 0 = курсор ещё ни разу не рисовался
+    
 	buffer_input resb 256
 	
 section .text
@@ -289,19 +454,19 @@ output:
 	call get_message
 
 .loop:
-    lodsb                   ; Загрузка байт из [ESI] в AL, ESI++
-    test al, al             ; Это ноль (конец строки)?
-	jz .done_out            ; Если да — выход
+    lodsb                   ; Загрузка 2 байт из [ESI] в AL
+    test al, al             ; конец строки
+	jz .done_out
         
-    cmp al, 10              ; Это перевод строки?
-    je .new_line            ; Если да — на логику перехода вниз
+    cmp al, 10              ; перевод строки
+    je .new_line
 
-    cmp al, 1               ; Это стирание?
-    je .backspace           ; Если да — на логику стирания
-        
+    cmp al, 1               ; стирание
+    je .backspace
+    
     ; печать обычного символа
     stosb                   ; Запись символ в [EDI], EDI++
-    mov al, WHITE_BLACK     ; Загрузка цвета
+    mov al, [color]         ; Загрузка цвета
     stosb                   ; Запись цвет в [EDI], EDI++
     cmp edi, VIDEO_MEM + ROW_SIZE * 25
     jae .scroll_out
@@ -330,10 +495,131 @@ output:
 	jbe .loop
 	sub edi, 2
 	mov byte [edi], 0x20 ; пробел
-	mov byte [edi+1], WHITE_BLACK
+	mov al, [color]
+	mov byte [edi+1], al
 	jmp .loop
 
 .done_out:
+    ret
+    
+input:
+.keyboard_handler:
+    pushad
+    push ds
+    push es
+    in al, 0x60
+
+    cmp al, 0xE0
+    je .set_e0
+
+    cmp byte [e0_flag], 1
+    je .handle_extended
+
+    ; Обычные клавиши
+    cmp al, 0x1D
+    je .ctrl_on
+    cmp al, 0x9D
+    je .ctrl_off
+
+    mov [keyboard_input], al
+    jmp .eoi
+
+.set_e0:
+    mov byte [e0_flag], 1
+    jmp .eoi
+
+.handle_extended:
+    mov byte [e0_flag], 0 
+    
+    call .udlr
+    jmp .eoi
+
+.ctrl_on:
+    mov byte [ctrl_flag], 1
+    jmp .eoi
+
+.ctrl_off:
+    mov byte [ctrl_flag], 0
+    jmp .eoi
+
+.eoi:
+    mov al, 0x20
+    out 0x20, al
+    pop es
+    pop ds
+    popad
+    iretd
+
+.udlr:
+    pushad
+    ; al из стека
+    mov al, [esp + 28]
+    
+    ; Восстановить старый символ под курсором
+    cmp byte [cursor_init], 0
+    je .skip_restore
+    mov edi, [cursor_pos]
+    mov bl, [saved_char]
+    mov [edi], bl
+    mov bl, [saved_attr]
+    mov [edi+1], bl
+    
+.skip_restore:
+    mov edi, [cursor_pos]
+    
+    cmp al, 0x4B
+    je .left
+    cmp al, 0x48
+    je .up
+    cmp al, 0x4D
+    je .right
+    cmp al, 0x50
+    je .down
+    jmp .draw_cursor
+
+.left:
+    cmp edi, VIDEO_MEM
+    jle .draw_cursor
+    sub edi, 2
+    jmp .draw_cursor
+
+.right:
+    mov eax, edi
+    sub eax, VIDEO_MEM
+    cmp eax, (ROW_SIZE * 25) - 2
+    jge .draw_cursor
+    add edi, 2
+    jmp .draw_cursor
+
+.up:
+    cmp edi, VIDEO_MEM + ROW_SIZE
+    jl .draw_cursor
+    sub edi, ROW_SIZE
+    jmp .draw_cursor
+
+.down:
+    mov eax, edi
+    sub eax, VIDEO_MEM
+    cmp eax, (ROW_SIZE * 25) - ROW_SIZE
+    jge .draw_cursor
+    add edi, ROW_SIZE
+    jmp .draw_cursor
+
+.draw_cursor:
+    ; Сохранить новую позицию
+    mov [cursor_pos], edi
+    ; Сохранить символ и атрибут
+    mov bl, [edi]
+    mov [saved_char], bl
+    mov bl, [edi+1]
+    mov [saved_attr], bl
+    
+    ; курсор
+    mov byte [edi], 0xF0
+    mov byte [cursor_init], 1
+    
+.done:
+    popad
     ret
 
 scroll_up:
@@ -356,26 +642,6 @@ scroll_up:
     pop eax
     mov edi, VIDEO_MEM + ROW_SIZE * 24
     ret
-    
-input:
-.keyboard_handler:
-	pushad
-	push ds
-	push es
-	in al, 0x60 ;в al скан код
-		
-	mov [keyboad_input], al
-	; EOI
-	mov al, 0x20
-	out 0x20, al
-		
-	pop es
-	pop ds
-	popad
-	iretd
-	
-.done:
-	ret
 	
 ; ВЫВОД ПО НОМЕРУ
 ; Вход: var_type_out - номер сообщения
@@ -400,7 +666,7 @@ print_char:
     je .backspace
     ; Обычный символ
     stosb
-    mov eax, 0x07
+    mov eax, [color]
     stosb
     
     cmp edi, VIDEO_MEM + ROW_SIZE * 25
@@ -423,9 +689,9 @@ print_char:
     imul eax, 25
     add eax, VIDEO_MEM
     cmp edi, eax
-    jge .scroll
     
     pop eax
+    jge .scroll
     ret
 
 .scroll:
@@ -447,7 +713,7 @@ print_char:
 	add edi, VIDEO_MEM
     mov ecx, 160
     shr ecx, 2
-    mov eax, 0x0720            ; ' ' + WHITE_BLACK (0x07)
+    mov eax, 0x0720           ; ' ' + WHITE_BLACK (0x07)
     rep stosd                 ; залить всё
 	
 	pop eax
@@ -495,31 +761,27 @@ read_sector_lba48:
 	mov al, 1 ;1 сектор
 	out dx, al
 	
-    mov eax, [cluster_low]  ; младшие 32 бита
-    mov ebx, [cluster_high]
-    
-    mov dx, 0x1F3
-    out dx, al ;0
-    mov dx, 0x1F4
-    shr eax, 8
-    out dx, al ;1
-    mov dx, 0x1F5
-    shr eax, 8
-    out dx, al ;2
-    
+    ; HOB (старшие байты адреса)
     mov eax, [cluster_low]
     shr eax, 24
     mov dx, 0x1F3
     out dx, al
-    
-    ; LBA4 (биты 32-39)
     mov eax, [cluster_high]
     mov dx, 0x1F4
     out dx, al
-
-    ; LBA5 (биты 40-47)
-    mov dx, 0x1F5
     shr eax, 8
+    mov dx, 0x1F5
+    out dx, al
+
+    ; Current (младшие байты адреса)
+    mov eax, [cluster_low]
+    mov dx, 0x1F3
+    out dx, al
+    shr eax, 8
+    mov dx, 0x1F4
+    out dx, al
+    shr eax, 8
+    mov dx, 0x1F5
     out dx, al
 
     ; READ SECTORS EXT (0x24)
@@ -537,7 +799,7 @@ read_sector_lba48:
     test al, 0x80
     jnz .wait_drq
     test al, 0x01
-    je .read_done
+    jnz .error_no_disk
     test al, 0x08
     jz .wait_drq
 
@@ -561,10 +823,10 @@ read_sector_lba48:
 ; cluster_low / cluster_high — LBA как в read_sector_lba48
 ; esi — адрес буфера для записи
 write_sector_lba48:
-    push ax
-    push bx
-    push cx
-    push dx
+    push eax
+    push ebx
+    push ecx
+    push edx
     push esi
     push edi
     
@@ -652,8 +914,11 @@ write_sector_lba48:
     mov dx, 0x1F7
     mov al, 0xEA         ; FLUSH CACHE EXT
     out dx, al
-
+    mov ecx, 1000000
+    
 .wait_flush:
+    dec ecx
+    jz .error
     in al, dx
     test al, 0x80
     jnz .wait_flush
@@ -663,10 +928,10 @@ write_sector_lba48:
 	pop es
     pop edi
     pop esi
-    pop dx
-    pop cx
-    pop bx
-    pop ax
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
     clc
     ret
 
@@ -687,3 +952,28 @@ write_sector_lba48:
     stc
     ret
     
+print_dec32:
+	push eax
+	push ebx
+	push ecx
+	push edx
+	mov ebx, 10
+	xor ecx, ecx
+	.split:
+	xor edx, edx
+	div ebx
+	push edx
+	inc ecx
+	test eax, eax
+	jnz .split
+	.out:
+	pop eax
+	add eax, '0'
+	call print_char
+	loop .out
+	pop edx
+	pop ecx
+	pop ebx
+	pop eax
+	ret
+

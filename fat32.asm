@@ -61,12 +61,20 @@ global give_cluster
 
 global fat_init
 global fat_flush
+global fat_put
 
 global read_cluster
 global fat_get
 global cluster_buffer
+extern boot_part_start
 
 global read_dir
+global find_free
+global rename
+global write_cluster
+
+extern ctrl_flag
+extern scancode_to_ascii
 
 extern name
 extern ext
@@ -79,10 +87,11 @@ extern output
 extern var_type_out
 extern print_char
 extern fs_superblock
-extern keyboad_input
 
 extern write_sector_lba48
 extern read_sector_lba48
+
+extern now_directory
 
 SECTOR_SIZE equ 512
 SECTORS_PER_CLUSTER equ 8
@@ -91,31 +100,36 @@ FAT_WINDOW_ENTRIES equ 128
 
 FAT_MAX_CLUSTER  equ 0x10000     ; верхняя граница для find_free
 FAT_WIN_ENTRIES  equ 128         ; 512/4 записей в секторе
+VIDEO_MEM equ 0xB8000
 
 section .data
 	size dd 0
 	first_new_cluster dd 0
 	dir_c db 3
 
-	buffer_folder_out db "[FOLDER]", 0
-	buffer_file_out db "[FILE]", 0
+	buffer_folder_out db "[FOLDER] ", 0
+	buffer_file_out db "[FILE] ", 0
 	
     fat_win_lba     dd 0xFFFFFFFF
     fat_dirty       db 0
     fat_lba         dd 0
     
     data_lba dd 0                ; ReservedSecCnt + NumFATs*FATSz32
+    
+    fat_sec_per_clus dd 8
+	fat_total_clusters dd 0
 
 section .bss
 	buffer_name_dir resb 256
 	buffer_name_out resb 12
 	cluster_buffer resb 4096 ; зависит от констант
 	name1 resb 11
-	
+    
     record_b resb 32
+    root_entry resb 32      ; синтетическая запись корня
     
     alignb 16
-    start_fat       resb 512
+    start_fat resb 512
 	
 section .text
 
@@ -123,39 +137,66 @@ fat_init:
 	push eax
 	push ebx
 	push ecx
+	push edx
 	
-	; ReservedSecCnt
-	movzx eax, word [fs_superblock + BPB_FAT32.ReservedSecCnt]
-	
-	; NumFATs * FATSz32
-	movzx ebx, byte [fs_superblock + BPB_FAT32.NumFATs]
-	mov ecx, [fs_superblock + BPB_FAT32.FATSz32]
-	imul ebx, ecx
-	
-	add eax, ebx
-	
-	; HiddSec (скрытые сектора до начала раздела)
-	add eax, [fs_superblock + BPB_FAT32.HiddSec]
-	mov [data_lba], eax
-	
+    mov ebx, [boot_part_start] ; база = LBA
+
+    movzx eax, byte [fs_superblock + BPB_FAT32.SecPerClus]
+    test eax, eax
+    jnz .spc_ok
+    mov eax, SECTORS_PER_CLUSTER
+    
+.spc_ok:
+    mov [fat_sec_per_clus], eax
+
     movzx eax, word [fs_superblock + BPB_FAT32.ReservedSecCnt]
+    add eax, ebx
     mov [fat_lba], eax
+
+    movzx ecx, byte [fs_superblock + BPB_FAT32.NumFATs]
+    test ecx, ecx
+    jnz .nf_ok
+    mov ecx, 2
+    
+.nf_ok:
+    imul ecx, [fs_superblock + BPB_FAT32.FATSz32]
+    add eax, ecx
+    mov [data_lba], eax
+
+    movzx edx, word [fs_superblock + BPB_FAT32.ReservedSecCnt]
+    add edx, ecx ; Reserved + NumFATs*FATSz
+    mov eax, [fs_superblock + BPB_FAT32.TotSec32]
+    sub eax, edx
+    jbe .geom_bad
+    mov ecx, [fat_sec_per_clus]
+    xor edx, edx
+    div ecx
+    mov [fat_total_clusters], eax
+    jmp .geom_done
+    
+.geom_bad:
+    mov dword [fat_total_clusters], 0
+    
+.geom_done:
     mov dword [fat_win_lba], -1
     mov byte [fat_dirty], 0
     
-    pop ecx
-    pop ebx
-    pop eax
-    ret
+	pop edx
+	pop ecx
+	pop ebx
+	pop eax
+	ret
 
 fat_load_window:
     push eax
+    push edi
     mov eax, [fat_lba]
     add eax, [fat_win_lba]
     mov [cluster_low], eax
     mov dword [cluster_high], 0
     mov edi, start_fat
     call read_sector_lba48
+    pop edi
     pop eax
     ret
 
@@ -218,33 +259,97 @@ fat_put:
     ret
     
 inp1_to_ne:
-	mov esi, oper_directory_1
-	mov edi, name
-	mov ecx, 2
-	rep movsd
-	
-	mov esi, oper_directory_1
-	add esi, 8
-	mov edi, ext
-	mov ecx, 3
-	rep movsb
-	
-	ret
+    mov esi, oper_directory_1
+    mov edi, name
+    mov ecx, 8
+    mov al, ' '
+    rep stosb          ; заполнить пробелами
+    mov edi, name
+    xor ecx, ecx
+    
+.copy_name:
+    lodsb
+    test al, al
+    jz .copy_ext
+    cmp al, '.'
+    je .copy_ext
+    cmp ecx, 8
+    jae .skip
+    stosb
+    inc ecx
+    
+.skip:
+    jmp .copy_name
+    
+.copy_ext:
+    mov edi, ext
+    mov ecx, 3
+    mov al, ' '
+    rep stosb
+    mov edi, ext
+    xor ecx, ecx
+    
+.copy_ext_loop:
+    lodsb
+    test al, al
+    jz .done
+    cmp ecx, 3
+    jae .skip_ext
+    stosb
+    inc ecx
+    
+.skip_ext:
+    jmp .copy_ext_loop
+    
+.done:
+    ret
 
 inp2_to_ne:
-	mov esi, oper_directory_2
-	mov edi, name
-	mov ecx, 2
-	rep movsd
-	
-	mov esi, oper_directory_2
-	add esi, 8
-	mov edi, ext
-	mov ecx, 3
-	rep movsb
-	
-	ret
-
+    mov esi, oper_directory_2
+    mov edi, name
+    mov ecx, 8
+    mov al, ' '
+    rep stosb
+    mov edi, name
+    xor ecx, ecx
+    
+.copy_name:
+    lodsb
+    test al, al
+    jz .copy_ext
+    cmp al, '.'
+    je .copy_ext
+    cmp ecx, 8
+    jae .skip
+    stosb
+    inc ecx
+    
+.skip:
+    jmp .copy_name
+    
+.copy_ext:
+    mov edi, ext
+    mov ecx, 3
+    mov al, ' '
+    rep stosb
+    mov edi, ext
+    xor ecx, ecx
+    
+.copy_ext_loop:
+    lodsb
+    test al, al
+    jz .done
+    cmp ecx, 3
+    jae .skip_ext
+    stosb
+    inc ecx
+    
+.skip_ext:
+    jmp .copy_ext_loop
+    
+.done:
+    ret
+    
 read_file: ; oper_directory_1 -> вывод в IO.asm
     ; вход: eax = DIR_ENTRY*
     test eax, eax
@@ -283,6 +388,8 @@ read_file: ; oper_directory_1 -> вывод в IO.asm
     call fat_get
     cmp eax, 0x0FFFFFF8
     jae .done
+    cmp eax, 2
+    jb .err_not_found
     mov ecx, eax
     jmp .next_cluster
 
@@ -293,12 +400,73 @@ read_file: ; oper_directory_1 -> вывод в IO.asm
 .done:
     ret
 	
-create_file: ; oper_directory_1 name ->
-	call find_free
-	call new_record_fat
-	call change_file
-	call new_r_sector
-	ret
+create_file:
+    call check_name_in_now_dir
+    test eax, eax
+    jnz .exists
+
+    call find_free
+    test eax, eax
+    jz .no_space
+
+    mov ecx, eax
+    mov eax, 0x0FFFFFF8
+    call fat_put
+    call fat_flush
+
+    mov [cluster_low], ecx
+    mov dword [cluster_high], 0
+    mov byte [rig], 0x20
+    mov dword [size], 0
+    call change_file
+    call new_r_sector
+
+    mov dword [var_type_out], 17
+    call output
+    ret
+.exists:
+    mov dword [var_type_out], 9
+    call output
+    ret
+.no_space:
+    mov dword [var_type_out], 36
+    call output
+    ret
+    
+check_name_in_now_dir:
+    pushad
+    call inp1_to_ne
+
+    mov esi, name
+    mov edi, name1
+    mov ecx, 8
+    rep movsb
+    mov esi, ext
+    mov ecx, 3
+    rep movsb
+
+    mov eax, now_directory
+    call dir_to_adress
+    test eax, eax
+    jz .not_found
+
+    movzx ecx, word [eax + DIR_ENTRY.cluster_high]
+    shl ecx, 16
+    movzx ebx, word [eax + DIR_ENTRY.cluster_low]
+    or ecx, ebx
+    mov edi, ecx
+
+    mov edx, name1
+    call find_in_dir
+    jmp .done
+
+.not_found:
+    xor eax, eax
+    
+.done:
+    mov [esp + 28], eax             ; вернуть eax через pushad-фрейм
+    popad
+    ret
 
 change_file:
 	call inp1_to_ne
@@ -341,12 +509,34 @@ change_file:
 
 	ret
 
-create_dir: ; oper_directory_1 name ->
-	call find_free
-	call new_record_fat
-	call change_dir
-	call new_r_sector
-	ret
+create_dir:
+    call check_name_in_now_dir
+    test eax, eax
+    jnz .exists
+
+    call find_free
+    test eax, eax
+    jz .no_space
+
+    mov byte [rig], 0x10
+    call new_record_fat
+    call change_dir
+    call new_r_sector
+    mov byte [rig], 0
+
+    mov dword [var_type_out], 18
+    call output
+    ret
+    
+.exists:
+    mov dword [var_type_out], 9
+    call output
+    ret
+    
+.no_space:
+    mov dword [var_type_out], 36
+    call output
+    ret
 	
 change_dir:
 	call inp1_to_ne
@@ -366,7 +556,6 @@ change_dir:
 	mov ecx, 3
 	rep movsb ; .ext
 
-	mov ax, [cluster_high]
 	mov al, [rig]
 	mov [ebp + DIR_ENTRY.attr], al
 	mov [ebp + DIR_ENTRY.nt_reserved], 0
@@ -376,6 +565,7 @@ change_dir:
     mov word [ebp + DIR_ENTRY.access_date], 0
     mov word [ebp + DIR_ENTRY.mod_time], 0
     mov word [ebp + DIR_ENTRY.mod_date], 0
+	mov ax, [cluster_high]
     mov word [ebp + DIR_ENTRY.cluster_high], ax
     mov ax, [cluster_low]
     mov word [ebp + DIR_ENTRY.cluster_low], ax
@@ -512,10 +702,13 @@ delete:
 
     ; зануление аргументов в области данных (один раз)
     mov byte [ebx + DIR_ENTRY.name], 0xE5
-    mov [ebx + DIR_ENTRY.ext], 0
-    mov [ebx + DIR_ENTRY.cluster_high], 0
-    mov [ebx + DIR_ENTRY.cluster_low], 0
-    mov [ebx + DIR_ENTRY.file_size], 0
+    mov byte [ebx + DIR_ENTRY.ext], 0
+    mov byte [ebx + DIR_ENTRY.ext+1], 0
+    mov byte [ebx + DIR_ENTRY.ext+2], 0
+    mov byte [ebx + DIR_ENTRY.attr], 0
+    mov word [ebx + DIR_ENTRY.cluster_high], 0
+    mov word [ebx + DIR_ENTRY.cluster_low], 0
+    mov dword [ebx + DIR_ENTRY.file_size], 0
 
     cmp edi, 0
     je .done
@@ -546,31 +739,38 @@ info: ; структура каталога
 dir_to_adress:
     pushad
     mov esi, eax
-    mov edi, root_cluster     ; с корня
-    
+    mov edi, root_cluster
+
 .next:
     cmp byte [esi], '/'
     jne .parse
     inc esi
     jmp .next
-    
+
 .parse:
     cmp byte [esi], 0
-    je .error
-    sub esp, 12                 ; временный буфер для 8.3-имени
-    mov edx, esp
-    push edi 
-    push ecx
-    mov edi, edx
-    mov ecx, 11
-    mov al, ' '
-    rep stosb                   ; заполнить пробелами
-    pop ecx 
-    pop edi
-    mov edi, edx
-    xor ecx, ecx
-    mov ebx, esi
-    
+    jne .not_root
+    mov eax, root_entry
+    mov byte [eax], '/'
+    mov byte [eax + 11], 0x10
+    mov word [eax + 20], 0
+    mov word [eax + 26], 2
+    mov dword [eax + 28], 0
+    jmp .return_entry
+
+.not_root:
+	sub esp, 16
+	mov edx, esp
+	mov [esp + 12], edi ; номер кластера каталога
+	mov edi, edx
+	mov ecx, 11
+	mov al, ' '
+	cld
+	rep stosb
+	mov edi, edx
+	xor ecx, ecx
+	mov ebx, esi
+
 .copy_name:
     cmp byte [ebx], 0
     je .done_name
@@ -587,12 +787,12 @@ dir_to_adress:
 .skip_name:
     inc ebx
     jmp .copy_name
-    
+
 .ext:
     inc ebx
     lea edi, [edx + 8]
     xor ecx, ecx
-    
+
 .copy_ext:
     cmp byte [ebx], 0
     je .done_name
@@ -607,66 +807,54 @@ dir_to_adress:
 .skip_ext:
     inc ebx
     jmp .copy_ext
-    
+
 .done_name:
-    push esi
-    call find_in_dir            ; запись в текущем каталоге (edi)
-    pop esi
-    test eax, eax
-    jz .not_found
-    cmp byte [esi], 0
-    je .found_last
-    cmp byte [esi], '/'
-    jne .not_found
-    test byte [eax + 11], 0x10  ; атрибут каталога
-    jz .not_found
-    movzx ecx, word [eax + 20]  ; cluster_high
-    shl ecx, 16
-    movzx ebx, word [eax + 26]  ; cluster_low
-	or ecx, ebx
-	mov edi, ecx
-    add esp, 12
-    inc esi
-    jmp .next
-    
+	mov esi, ebx
+	mov edi, [esp + 12]
+	push esi
+	call find_in_dir
+	pop esi
+
 .not_found:
     add esp, 12
-    
+
 .error:
-	mov dword [var_type_out], 40
-    	call output
-    	mov dword [var_type_out], 0
-    mov [esp + 28], eax
-    popad
-    ret
-    
+    mov dword [var_type_out], 40
+    call output
+    mov dword [var_type_out], 0
+    xor eax, eax
+    jmp .return_entry
+
 .found_last:
     add esp, 12
+    
+.return_entry:
     mov [esp + 28], eax
     popad
     ret
 
 ; find_in_dir – поиск записи с именем (edx) в каталоге (edi)
 find_in_dir:
-    push ebx 
+    push ebx
     push ecx
     push edx
     push esi
     push edi
     mov esi, edx
-    
+
 .next_cluster:
-	mov ecx, edi
+    mov ebp, edi
+    mov ecx, ebp
     call read_cluster
     mov ebx, cluster_buffer
-    mov ecx, 128                ; 4096 / 32
-    
+    mov ecx, 128
+
 .scan:
     cmp byte [ebx], 0
-    je .not_found
+    je .end_list
     cmp byte [ebx], 0xE5
     je .skip
-    test byte [ebx + 11], 0x08  ; метка тома
+    test byte [ebx + 11], 0x08
     jnz .skip
     push ecx
     push esi
@@ -676,31 +864,30 @@ find_in_dir:
     repe cmpsb
     pop edi
     pop esi
-	pop ecx
+    pop ecx
     je .found
-    
+
 .skip:
     add ebx, 32
     loop .scan
-    push edi
-    mov ecx, edi
+
+    mov ecx, ebp
     call fat_get
-    pop edi
     cmp eax, 0x0FFFFFF8
-    jae .not_found
+    jae .end_list
+    
+    cmp eax, 2
+    jb .end_list
     mov edi, eax
     jmp .next_cluster
-    
-.not_found:
-	mov dword [var_type_out], 83
-    	call output
-    	mov dword [var_type_out], 0
-    	xor eax, eax
+
+.end_list:
+    xor eax, eax
     jmp .done
-    
+
 .found:
     mov eax, ebx
-    
+
 .done:
     pop edi
     pop esi
@@ -806,6 +993,7 @@ change_perm:
 ; Вход: ecx – номер кластера
 ; Выход: cluster_buffer заполнен
 read_cluster:
+	push edi
     sub ecx, 2
     imul ecx, SECTORS_PER_CLUSTER
     add ecx, [data_lba]          ; ecx = LBA первого сектора кластера
@@ -831,7 +1019,8 @@ read_cluster:
     inc ecx
     dec edx
     jnz .read_loop
-
+	
+	pop edi
     ret
 
 ; Вход: ecx = номер кластера, cluster_buffer содержит данные для записи
@@ -867,83 +1056,51 @@ write_cluster:
     ret
     
 read_dir: ; вывод структуры директории
-	mov eax, oper_directory_1
-	call dir_to_adress
-	test eax, eax
-	jz .not_found
-	movzx ecx, word [eax + DIR_ENTRY.cluster_high]
-	shl ecx, 16
-	movzx ebx, word [eax + DIR_ENTRY.cluster_low]
-	or ecx, ebx
-	jmp .print_loop
-	ret
-	
+    mov eax, oper_directory_1
+    call dir_to_adress
+    test eax, eax
+    jz .not_found
+    movzx ecx, word [eax + 20]
+    shl ecx, 16
+    movzx ebx, word [eax + 26]
+    or ecx, ebx
+    mov ebp, ecx
+    jmp .print_loop
+
 .print_loop:
-    push ebx 
+    push ebx
     push ecx
     push edx
     push esi
     push edi
-    mov esi, edx
-    
+
 .next_cluster:
+    mov ecx, ebp
     call read_cluster
     mov ebx, cluster_buffer
-    mov esi, 128                ; 4096 / 32
-    
-.skip:
-    add ebx, 32
-	dec esi
-	jnz .scan
-    push ecx
-    call fat_get
-    pop ecx
-    cmp eax, 0x0FFFFFF8
-    jae .not_found
-    mov ecx, eax
-    jmp .next_cluster
-    
-.not_found:
-	mov dword [var_type_out], 83
-    	call output
-    	mov dword [var_type_out], 0
-    jmp .done
-    
-.found:
-    mov eax, ebx
-    
-.done:
-    pop edi
-    pop esi
-    pop edx
-    pop ecx
-    pop ebx
-    ret
-	
+    mov ecx, 128
+
 .scan:
     cmp byte [ebx], 0
-    je .not_found
-    cmp byte [ebx], 0xE5          ; удалённая запись — пропуск
+    je .end_list
+    cmp byte [ebx], 0xE5
     je .skip
-    test byte [ebx + 11], 0x08    ; метка тома — пропуск
+    test byte [ebx + 11], 0x08
     jnz .skip
     call take_name
-    test byte [ebx + 11], 0x10    ; бит каталога
+    test byte [ebx + 11], 0x10
     jnz .print_name_folder
-
-.print_name_file:
-    push esi                      ; сохранить счётчик записей
     mov esi, buffer_file_out
     jmp .print_entry
 
 .print_name_folder:
-    push esi
     mov esi, buffer_folder_out
 
 .print_entry:
-    cld
+    push ecx
+    push ebx
     
-.print_prefix_loop:               ; вывод префикса "[FILE]" / "[FOLDER]"
+.print_prefix_loop:
     lodsb
     test al, al
     jz .print_prefix_done
@@ -953,20 +1110,44 @@ read_dir: ; вывод структуры директории
     
 .print_prefix_done:
     mov esi, buffer_name_out
-    push ebp
-    mov ebp, 12
+    mov ecx, 12
     
 .print_name_loop:
     lodsb
-    movzx eax, al                 ; обнулить старшие 24 бита
+    movzx eax, al
     call print_char
-    dec ebp
-    jnz .print_name_loop
-    pop ebp
-    mov eax, 10                   ; перенос
+    loop .print_name_loop
+    mov eax, 10
     call print_char
-    pop esi                       ; восстановить счётчик записей
-    jmp .skip                     ; продолжить сканирование каталога
+    pop ebx
+    pop ecx
+
+.skip:
+    add ebx, 32
+    dec ecx
+    jnz .scan
+
+    mov ecx, ebp
+    call fat_get
+    cmp eax, 0x0FFFFFF8
+    jae .done
+    mov ebp, eax
+    jmp .next_cluster
+
+.end_list:
+.done:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+
+.not_found:
+    mov dword [var_type_out], 83
+    call output
+    mov dword [var_type_out], 0
+    jmp .done
     
 take_name: ; кластер ebx вывод в buffer_name_out 8.3
 	push esi
@@ -992,17 +1173,25 @@ take_name: ; кластер ebx вывод в buffer_name_out 8.3
 	
 start_fat_read_from_disk: ;TODO
 	ret
-	
-	
-; вход:  start_fat — адрес буфера с фат
-; выход: eax = номер свободного кластера, или 0 если не нашли
 
+; -> eax = номер свободного кластера, или 0
 find_free:
-    push ebx
-    push ecx
+	push ebx
+	push ecx
+	push edx
+	push edi
+
+    mov edx, [fat_total_clusters]
+    test edx, edx
+    jnz .have_geom
+    mov edx, FAT_MAX_CLUSTER                ; запасной предел, если геометрия не посчитана
+    
+.have_geom:
+    add edx, 2
     mov ebx, 2
+    
 .scan:
-    cmp ebx, FAT_MAX_CLUSTER
+    cmp ebx, edx
     jae .none
     mov ecx, ebx
     call fat_get
@@ -1010,28 +1199,47 @@ find_free:
     jz .found
     inc ebx
     jmp .scan
+    
 .found:
     mov eax, ebx
+    pop edi
+    pop edx
     pop ecx
     pop ebx
     ret
+    
 .none:
     xor eax, eax
+    pop edi
+    pop edx
     pop ecx
     pop ebx
     ret
     
 ; eax - номер свободного кластера
+; -> кластер занят в FAT, номер лежит в [cluster_low], [cluster_high]
 new_record_fat:
-    sub eax, 2
-    mov ecx, SECTORS_PER_CLUSTER
-    mul ecx
-    add eax, [data_lba]
-    adc edx, 0
+	push ebx
+    mov ebx, eax ; номер кластера в ebx
+    mov ecx, eax
+    mov eax, 0x0FFFFFF8
+    call fat_put
+    call fat_flush
 
-    mov [cluster_low], eax     ; младшие 32 бита
-    mov [cluster_high], edx    ; старшие 32 бита
-    ret
+    mov [cluster_low], ebx ; для change_dir/change_file
+    mov dword [cluster_high], 0
+
+    mov ecx, ebx
+    call read_cluster
+    mov edi, cluster_buffer
+    mov ecx, 1024
+    xor eax, eax
+    cld
+    rep stosd
+    mov ecx, ebx
+    call write_cluster
+	pop ebx
+	ret
     
 ; record_b -> запись в диск
 new_r_sector:
@@ -1044,7 +1252,7 @@ new_r_sector:
     rep movsb
 
     ; первый кластер каталога
-    mov eax, oper_directory_1
+    mov eax, now_directory
     call dir_to_adress
     test eax, eax
     jz .no_space
@@ -1090,6 +1298,8 @@ new_r_sector:
     pop ebx
     cmp eax, 0x0FFFFFF8
     jae .no_space
+    cmp eax, 2
+    jb .no_space
     mov ecx, eax
     jmp .cluster_loop
 
@@ -1107,7 +1317,6 @@ new_r_sector:
     ret
 
 .name_exists:
-	mov dword [var_type_out], 6
     	call output
     	mov byte [var_type_out], 0
     popad
@@ -1117,3 +1326,74 @@ new_r_sector:
     popad
     ret
     
+; eax = значение -> 8 hex
+print_hex32:
+    pushad
+    mov ebx, eax
+    mov ecx, 8
+    
+.digit:
+    rol ebx, 4
+    mov eax, ebx
+    and eax, 0x0F
+    cmp eax, 10
+    jb .dec
+    add eax, 'A' - 10
+    jmp .out
+    
+.dec:
+    add eax, '0'
+    
+.out:
+    call print_char
+    loop .digit
+    popad
+    ret
+    
+rename:
+	pushad
+    mov eax, oper_directory_1
+    call dir_to_adress
+    test eax, eax
+    jz .done
+    mov ebx, eax
+    sub ebx, cluster_buffer       ; смещение записи внутри кластера
+    cmp ebx, 4096
+    jae .done
+
+    call inp2_to_ne               ; новое имя -> name/ext
+    mov esi, name
+    mov edi, name1
+    mov ecx, 8
+    cld
+    rep movsb
+    mov esi, ext
+    mov ecx, 3
+    rep movsb
+
+    mov eax, now_directory
+    call dir_to_adress
+    test eax, eax
+    jz .done
+    movzx ecx, word [eax + DIR_ENTRY.cluster_high]
+    shl ecx, 16
+    movzx edx, word [eax + DIR_ENTRY.cluster_low]
+    or ecx, edx
+    mov ebp, ecx                  ; кластер каталога
+    call read_cluster
+
+    mov edi, cluster_buffer
+    add edi, ebx
+    mov esi, name1
+    mov ecx, 11
+    rep movsb
+
+    mov ecx, ebp
+    call write_cluster
+    mov dword [var_type_out], 20
+    call output
+    mov dword [var_type_out], 0
+    
+.done:
+	popad
+	ret
