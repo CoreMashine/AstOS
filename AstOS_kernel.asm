@@ -58,6 +58,10 @@ extern flags
 extern cursor_pos
 extern cursor_init
 
+extern shift_flag
+
+global scancode_to_ascii_shift
+
 global var_type_out
 global keyboard_input
 global read_point    ; указатель на читаемый
@@ -172,6 +176,12 @@ section .data
 		db 'q','w','e','r','t','y','u','i','o','p','[',']',0,0,'a','s'
 		db 'd','f','g','h','j','k','l',';',"'",0,0,0,'z','x','c','v'
 		db 'b','n','m',',','.','/',0,0,0,' '
+	
+	scancode_to_ascii_shift:
+		db 0,0,'!','@','#','$','%','^','&','*','(',')','_','+',0,0
+		db 'Q','W','E','R','T','Y','U','I','O','P','{','}',0,0,'A','S'
+		db 'D','F','G','H','J','K','L',':','"','~',0,'|','Z','X','C','V'
+		db 'B','N','M','<','>','?',0,0,0,' '
 		
 	open_str    db 'open ',0
 	perm_str    db 'perm ',0
@@ -384,12 +394,11 @@ check_file_system:
     popa
     
     mov ecx, 1000000
-
+    
 .loop_err_poff:
-	cmp ecx, 0
-	je .loop_err_poff
-	dec ecx
-	call poweroff
+    dec ecx
+    jnz .loop_err_poff
+    call poweroff
     ret
     
 .cfs_done:
@@ -399,13 +408,15 @@ check_file_system:
     ret
     
 kernel:
-	hlt
-	
     cmp byte [keyboard_input], 0
-    je kernel
-    call .input
     
-	jmp kernel
+    jne .kb_ready
+    hlt
+    jmp kernel
+    
+.kb_ready:
+    call .input
+    jmp kernel
 
 ; получить указатель на текущую запись
 .get_active_mount:
@@ -828,12 +839,19 @@ kernel:
     jmp .unknown_command
     
 .open:
-	mov edx, 1
-	call .take_inp
-	call give_cluster
-	call edit_file
-	call clear
-	ret
+    mov edx, 1
+    call .take_inp
+    call give_cluster
+    test eax, eax
+    jnz .open_edit
+    mov dword [var_type_out], 4   ; файл не найден
+    call output
+    ret
+
+.open_edit:
+    call edit_file
+    call clear
+    ret
     
 .perm:
 	mov edx, 2
@@ -1231,14 +1249,25 @@ bits 32
 	
 clear:
     push eax
+    push edx
     push ecx
+    
     mov edi, VIDEO_MEM
     mov ecx, 25 * 80
-    mov ax, 0x0720            ; ' ' + WHITE_BLACK (0x07)
-    shr ecx, 1
-    rep stosd                 ; залить всё
+    
+	movzx eax, byte [color]
+	shl eax, 8
+	or eax, 0x20          ; одна ячейка: attr:char
+	mov edx, eax
+	shl eax, 16
+	or eax, edx           ; две одинаковые ячейки для rep stosd
+	shr ecx, 1
+	rep stosd
+
     mov edi, VIDEO_MEM        ; курсор обратно в начало
+    
     pop ecx
+    pop edx
     pop eax
     ret
     
@@ -1542,9 +1571,9 @@ x_file_run:
     ret
 
 pm_to_rm:
-    cli
     mov [pm_saved_esp], esp
     pushfd
+    cli
     pop dword [pm_saved_eflags]
     sgdt [pm_saved_gdtr]
     sidt [pm_saved_idtr]
