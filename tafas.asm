@@ -18,8 +18,9 @@ CLUSTER_SIZE         equ 4096
 FIRST_CLUSTER_OFFSET equ 0x1000
 
 ; максимальное число ключей в одном узле
-BPT_M equ 254                            ; BPT_M = 2^n-1 либо менять xor esi, BPT_M
-BPT_CHILDREN equ 512
+BPT_M equ 254                       ; BPT_M = 2^n-1 либо менять xor esi, BPT_M
+BPT_MAX_KEYS equ BPT_M + 1          ; 255 — размер массивов
+BPT_CHILDREN equ BPT_M + 2          ; 256 — детей с учётом overflow
 ; минимум
 BPT_MIN equ 155
 BPT_N_LVL equ 4
@@ -30,8 +31,8 @@ struc bpt_leaf_node
 	.n_keys:    resb 1              ; 1  текущее число ключей
 	.disk_lba:  resd 1              ; 2  LBA кластера узла на диске
 	.pad:       resb 2              ; 6  выравнивание, чтобы keys были по смещению 8
-	.keys:      resq BPT_M          ; 8  ключи [0 .. n_keys-1] (8 байт каждый)
-	.values:    resd BPT_M          ; 8 + 8*BPT_M  указатели
+	.keys:      resd BPT_MAX_KEYS * 2   ; 8  ключи [0 .. n_keys-1] (8 байт каждый)
+	.values:    resd BPT_MAX_KEYS   ; 8 + 8*BPT_M  указатели
 	.next:      resd 1              ; 8 + 8*BPT_M + 4*BPT_M  LBA следующего листа
 endstruc
 
@@ -40,7 +41,7 @@ struc bpt_internal_node
 	.n_keys:    resb 1              ; 1  текущее число ключей
 	.disk_lba:  resd 1              ; 2  LBA кластера узла на диске
 	.pad:       resb 2              ; 6  выравнивание, чтобы keys были по смещению 8
-	.keys:      resq BPT_M          ; 8  ключи [0 .. n_keys-1] (8 байт каждый)
+	.keys:      resd BPT_MAX_KEYS * 2   ; 8  ключи [0 .. n_keys-1] (8 байт каждый)
 	.children:  resd BPT_CHILDREN   ; 8 + 8*BPT_M  дети [0 .. n_keys]
 endstruc
 
@@ -82,25 +83,31 @@ section .data
     heap_pos_lsm dd 0
     heap_pos_bpt dd 0
     
-    bpt_root     dd 0        ; указатель на корень B+ дерева
-    tmp_val      dd 0        ; значение на время вставки
-    tmp_key      dd 0        ; ключ
+    bpt_root dd 0        ; указатель на корень B+ дерева
+    tmp_val dd 0        ; значение на время вставки
+    tmp_key dd 0        ; ключ
     
-    tmp_key_low  dd 0
+    tmp_key_low dd 0
     tmp_key_high dd 0
-    tmp_id       dd 0
-    tmp_ptr      dd 0
-    tmp_child    dd 0
+    tmp_id dd 0
+    tmp_ptr dd 0
+    tmp_child dd 0
     
-    copy_src     dd 0
+    tmp_split_node dd 0
+	tmp_split_right dd 0
+	tmp_split_idx dd 0
+	tmp_split_n dd 0
+	tmp_split_mid dd 0
+    
+    copy_src dd 0
 	copy_dst_dir dd 0
-	copy_new     dd 0
+	copy_new dd 0
 
 section .bss
-    heap_start_lsm         resb 0x640000   ; пул памяти
-    heap_start_bpt         resb 0x640000
-    bpt_path           resd 16      ; путь от корня к листу
-    bpt_depth          resd 1       ; текущая глубина
+    heap_start_lsm resb 0x640000   ; пул памяти
+    heap_start_bpt resb 0x640000
+    bpt_path resd 16      ; путь от корня к листу
+    bpt_depth resd 1       ; текущая глубина
     buffer_name_deamon resb 11
     
     node_buf resb 4096
@@ -622,54 +629,71 @@ bpt_insert:
     pop edx
     ret
 
-
+; ebx = leaf, ecx = key_low, edx = key_high, eax = value ->
 bpt_leaf_insert:
+    push eax
+    push ebx
+    push ecx
     push edx
     push esi
+    push edi
+    push ebp
 
     mov [tmp_val], eax
-    movzx edx, byte [ebx + bpt_leaf_node.n_keys]
-    mov esi, edx
+
+    movzx ebp, byte [ebx + bpt_leaf_node.n_keys] ; ebp = n
+    xor edi, edi ; edi = pos
+
+.find_pos:
+    cmp edi, ebp
+    jge .found_pos
+    mov eax, [ebx + bpt_leaf_node.keys + edi*8 + 4]
+    cmp edx, eax
+    jb .found_pos
+    ja .next
+    
+    mov eax, [ebx + bpt_leaf_node.keys + edi*8]
+    cmp ecx, eax
+    jbe .found_pos
+    
+.next:
+    inc edi
+    jmp .find_pos
+
+.found_pos:
+    mov esi, ebp
     
 .shift:
-    test esi, esi
-    jz .place
-    ; сравнение 64-битного ключа
-    mov eax, [ebx + bpt_leaf_node.keys + esi*8 - 8 + 4]  ; старшие 32 бита
-    cmp eax, [tmp_key_high]
-    jb .place
-    ja .shift_key
-    mov eax, [ebx + bpt_leaf_node.keys + esi*8 - 8]      ; младшие 32 бита
-    cmp eax, [tmp_key_low]
-    jb .place
-    
-.shift_key:
-    ; сдвиг ключа (8 байт)
-    mov eax, [ebx + bpt_leaf_node.keys + esi*8 - 8 + 4]
-    mov [ebx + bpt_leaf_node.keys + esi*8 + 4], eax
+    cmp esi, edi
+    jle .shift_done
     mov eax, [ebx + bpt_leaf_node.keys + esi*8 - 8]
     mov [ebx + bpt_leaf_node.keys + esi*8], eax
-    ; значение (4 байта)
+    mov eax, [ebx + bpt_leaf_node.keys + esi*8 - 8 + 4]
+    mov [ebx + bpt_leaf_node.keys + esi*8 + 4], eax
     mov eax, [ebx + bpt_leaf_node.values + esi*4 - 4]
     mov [ebx + bpt_leaf_node.values + esi*4], eax
     dec esi
     jmp .shift
-
-.place:
-    mov eax, [tmp_key_low]
-    mov [ebx + bpt_leaf_node.keys + esi*8], eax
-    mov eax, [tmp_key_high]
-    mov [ebx + bpt_leaf_node.keys + esi*8 + 4], eax
+    
+.shift_done:
+    mov [ebx + bpt_leaf_node.keys + edi*8], ecx
+    mov [ebx + bpt_leaf_node.keys + edi*8 + 4], edx
     mov eax, [tmp_val]
-    mov [ebx + bpt_leaf_node.values + esi*4], eax
+    
+    mov [ebx + bpt_leaf_node.values + edi*4], eax
     inc byte [ebx + bpt_leaf_node.n_keys]
 
+    pop ebp
+    pop edi
     pop esi
     pop edx
+    pop ecx
+    pop ebx
+    pop eax
     ret
 
-
 bpt_split_leaf:
+    push ebp
     push edx
     push esi
     push edi
@@ -682,31 +706,32 @@ bpt_split_leaf:
     mov byte [edi + bpt_leaf_node.is_leaf], 1
     mov byte [edi + bpt_leaf_node.n_keys], 0
 
-    ; mid = n_keys / 2
-    movzx ecx, byte [ebx + bpt_leaf_node.n_keys]
-    shr ecx, 1                  ; ecx = mid
-    mov esi, ecx                ; esi = source index, стартует с mid
-    xor edx, edx                ; edx = destination index
+    ; mid = n/2, count = n - mid
+    movzx ecx, byte [ebx + bpt_leaf_node.n_keys] ; ecx = n
+    mov ebp, ecx
+    shr ecx, 1 ; ecx = mid
+    mov esi, ecx ; src = mid
+    xor edx, edx ; dst = 0
+    sub ebp, ecx ; ebp = n - mid
 
 .move:
-    cmp edx, ecx
-    jae .moved
-    ; копирование 8-байтного ключа: left[mid + edx] -> right[edx]
+    test ebp, ebp
+    jz .moved
     mov eax, [ebx + bpt_leaf_node.keys + esi*8]
     mov [edi + bpt_leaf_node.keys + edx*8], eax
     mov eax, [ebx + bpt_leaf_node.keys + esi*8 + 4]
     mov [edi + bpt_leaf_node.keys + edx*8 + 4], eax
-    ; копирование 4-байтного значения
     mov eax, [ebx + bpt_leaf_node.values + esi*4]
     mov [edi + bpt_leaf_node.values + edx*4], eax
     inc esi
     inc edx
+    dec ebp
     jmp .move
 
 .moved:
-    ; n_keys: left = mid, right = old_n_keys - mid
+    ; left = mid, right = n - mid
     movzx eax, byte [ebx + bpt_leaf_node.n_keys]
-    sub eax, ecx                ; right_count = old_n_keys - mid
+    sub eax, ecx
     mov [ebx + bpt_leaf_node.n_keys], cl
     mov [edi + bpt_leaf_node.n_keys], al
 
@@ -716,21 +741,24 @@ bpt_split_leaf:
     mov [ebx + bpt_leaf_node.next], edi
 
     ; separator = первый ключ правого узла
-    mov ecx, [edi + bpt_leaf_node.keys]      ; младшие 32 бита
-    mov edx, [edi + bpt_leaf_node.keys + 4]  ; старшие 32 бита
+    mov ecx, [edi + bpt_leaf_node.keys]
+    mov edx, [edi + bpt_leaf_node.keys + 4]
 
-    ; esi в цикле был забит индексом — восстановить родителя заново
+    ; проверка родителя
     mov eax, [bpt_depth]
     sub eax, 2
     jb .make_new_root
 
-    mov esi, [bpt_path + eax*4]
+    mov esi, [bpt_path + eax*4] ; parent
+    mov [tmp_split_idx], eax
+    call bpt_internal_insert ; разделитель (esi, ecx:edx, edi)
 
     movzx eax, byte [esi + bpt_internal_node.n_keys]
     cmp eax, BPT_M
-    jge .split_parent
+    jbe .split_done
 
-    call bpt_internal_insert
+    mov ecx, [tmp_split_idx]
+    call bpt_internal_split ; рекурсивный сплит родителя
     jmp .split_done
 
 .make_new_root:
@@ -740,20 +768,18 @@ bpt_split_leaf:
     mov [bpt_root], eax
     mov byte [eax + bpt_internal_node.is_leaf], 0
     mov byte [eax + bpt_internal_node.n_keys], 1
-    mov [eax + bpt_internal_node.keys], ecx      ; младшие 32 бита
-    mov [eax + bpt_internal_node.keys + 4], edx  ; старшие 32 бита
+    mov [eax + bpt_internal_node.keys], ecx
+    mov [eax + bpt_internal_node.keys + 4], edx
     mov [eax + bpt_internal_node.children], ebx
     mov [eax + bpt_internal_node.children + 4], edi
     jmp .split_done
-
-.split_parent:
-    call bpt_internal_insert
 
 .split_done:
     pop ecx
     pop edi
     pop esi
     pop edx
+    pop ebp
     ret
 
 .split_oom:
@@ -761,52 +787,191 @@ bpt_split_leaf:
     pop edi
     pop esi
     pop edx
+    pop ebp
     ret
+    
+; Вход: esi = internal node с n_keys = BPT_M+1, ecx = индекс узла в bpt_path
+; Выход: узел разбит, разделитель вставлен в родителя (при необходимости — рекурсия вверх)
+bpt_internal_split:
+    pusha
 
+    mov [tmp_split_node], esi
+    mov [tmp_split_idx], ecx
 
-bpt_internal_insert:
-    push edx
-    push eax
-    push ecx
-    push edi
+    movzx eax, byte [esi + bpt_internal_node.n_keys]
+    mov [tmp_split_n], eax
+    shr eax, 1
+    mov [tmp_split_mid], eax ; mid = 127
 
-    mov [tmp_key_low], ecx
-    mov [tmp_key_high], edx
-    mov [tmp_child], edi
+    ; правый узел
+    call bpt_alloc_internal
+    test eax, eax
+    jz .done
+    mov edi, eax
+    mov [tmp_split_right], edi
+    mov byte [edi + bpt_internal_node.is_leaf], 0
+    mov byte [edi + bpt_internal_node.n_keys],  0
+
+    mov esi, [tmp_split_node]
+
+    mov ebp, [tmp_split_n]
+    sub ebp, [tmp_split_mid]
+    dec ebp ; count = n - mid - 1
+    mov edx, [tmp_split_mid]
+    inc edx ; src = mid + 1
+    xor ebx, ebx
+    
+.ck:
+    test ebp, ebp
+    jz .ck_done
+    mov eax, [esi + bpt_internal_node.keys + edx*8]
+    mov [edi + bpt_internal_node.keys + ebx*8], eax
+    mov eax, [esi + bpt_internal_node.keys + edx*8 + 4]
+    mov [edi + bpt_internal_node.keys + ebx*8 + 4], eax
+    inc edx
+    inc ebx
+    dec ebp
+    jmp .ck
+    
+.ck_done:
+    mov ebp, [tmp_split_n]
+    sub ebp, [tmp_split_mid] ; count = n - mid
+    mov edx, [tmp_split_mid]
+    inc edx
+    xor ebx, ebx
+    
+.cc:
+    test ebp, ebp
+    jz .cc_done
+    mov eax, [esi + bpt_internal_node.children + edx*4]
+    mov [edi + bpt_internal_node.children + ebx*4], eax
+    inc edx
+    inc ebx
+    dec ebp
+    jmp .cc
+    
+.cc_done:
+    mov eax, [tmp_split_mid]
+    mov [esi + bpt_internal_node.n_keys], al
+    mov eax, [tmp_split_n]
+    sub eax, [tmp_split_mid]
+    dec eax
+    mov [edi + bpt_internal_node.n_keys], al
+
+    mov eax, [tmp_split_mid]
+    mov ecx, [esi + bpt_internal_node.keys + eax*8]
+    mov edx, [esi + bpt_internal_node.keys + eax*8 + 4]
+    ; edi = новый правый ребёнок
+
+    mov eax, [tmp_split_idx]
+    test eax, eax
+    jz .new_root
+
+    dec eax
+    mov esi, [bpt_path + eax*4] ; parent
+    call bpt_internal_insert ; ecx:edx = sep, edi = right
 
     movzx edx, byte [esi + bpt_internal_node.n_keys]
-    mov eax, edx
-    
-.shift_int:
-    test eax, eax
-    jz .place_int
-    ; сдвиг 8-байтного ключа
-    mov ecx, [esi + bpt_internal_node.keys + eax*8 - 8 + 4]
-    mov [esi + bpt_internal_node.keys + eax*8 + 4], ecx
-    mov ecx, [esi + bpt_internal_node.keys + eax*8 - 8]
-    mov [esi + bpt_internal_node.keys + eax*8], ecx
-    ; сдвиг child
-    mov ecx, [esi + bpt_internal_node.children + eax*4]
-    mov [esi + bpt_internal_node.children + eax*4 + 4], ecx
-    dec eax
-    jmp .shift_int
+    cmp edx, BPT_M
+    jbe .done
 
-.place_int:
+    mov ecx, eax ; eax = parent index
+    call bpt_internal_split
+    jmp .done
+
+.new_root:
+    call bpt_alloc_internal
+    test eax, eax
+    jz .done
+    mov [bpt_root], eax
+    mov byte [eax + bpt_internal_node.is_leaf], 0
+    mov byte [eax + bpt_internal_node.n_keys], 1
+    mov [eax + bpt_internal_node.keys], ecx
+    mov [eax + bpt_internal_node.keys + 4], edx
+    mov ebx, [tmp_split_node]
+    mov [eax + bpt_internal_node.children], ebx
+    mov ebx, [tmp_split_right]
+    mov [eax + bpt_internal_node.children + 4], ebx
+
+.done:
+    popa
+    ret
+
+; esi = internal node, ecx:edx = key (low:high), edi = new right child ->
+bpt_internal_insert:
+    push eax
+    push ebx
+    push ecx
+    push edx
+    push edi
+    push ebp
+
+    mov [tmp_key_low],  ecx
+    mov [tmp_key_high], edx
+    mov [tmp_child],    edi
+
+    movzx edx, byte [esi + bpt_internal_node.n_keys]     ; edx = n
+    xor eax, eax
+
+.find_pos:
+    cmp eax, edx
+    jge .found_pos
+    mov ecx, [esi + bpt_internal_node.keys + eax*8 + 4]  ; keys[i]_high
+    mov ebx, [tmp_key_high]
+    cmp ebx, ecx
+    jb  .found_pos
+    ja  .next_pos
+    mov ecx, [esi + bpt_internal_node.keys + eax*8]      ; keys[i]_low
+    mov ebx, [tmp_key_low]
+    cmp ebx, ecx
+    jbe .found_pos
+    
+.next_pos:
+    inc eax
+    jmp .find_pos
+
+.found_pos:
+    mov ecx, edx
+    
+.shift_keys:
+    cmp ecx, eax
+    jle .shift_keys_done
+    mov ebp, [esi + bpt_internal_node.keys + ecx*8 - 8]
+    mov [esi + bpt_internal_node.keys + ecx*8],     ebp
+    mov ebp, [esi + bpt_internal_node.keys + ecx*8 - 8 + 4]
+    mov [esi + bpt_internal_node.keys + ecx*8 + 4], ebp
+    dec ecx
+    jmp .shift_keys
+    
+.shift_keys_done:
+    mov ecx, edx
+    
+.shift_children:
+    cmp ecx, eax
+    jle .shift_children_done
+    mov ebp, [esi + bpt_internal_node.children + ecx*4]
+    mov [esi + bpt_internal_node.children + ecx*4 + 4], ebp
+    dec ecx
+    jmp .shift_children
+    
+.shift_children_done:
     mov ecx, [tmp_key_low]
     mov edx, [tmp_key_high]
     mov edi, [tmp_child]
-    mov [esi + bpt_internal_node.keys + eax*8], ecx      ; младшие 32 бита
-    mov [esi + bpt_internal_node.keys + eax*8 + 4], edx  ; старшие 32 бита
+    
+    mov [esi + bpt_internal_node.keys + eax*8], ecx
+    mov [esi + bpt_internal_node.keys + eax*8 + 4], edx
     mov [esi + bpt_internal_node.children + eax*4 + 4], edi
     inc byte [esi + bpt_internal_node.n_keys]
 
+    pop ebp
     pop edi
-    pop ecx
-    pop eax
     pop edx
+    pop ecx
+    pop ebx
+    pop eax
     ret
-
-
+    
 delete_bp: ; eax - указатель на родителя
     push edx
     push ecx
@@ -1070,8 +1235,8 @@ alloc_disk_cluster:
 	call read_sector_lba48
 	mov ecx, 128
 	repe scasd
-	cmp edi, 0
-	jb .done
+	test ecx, ecx
+	jz .done
 	inc dword [cluster_low]
 	jmp .loop
 

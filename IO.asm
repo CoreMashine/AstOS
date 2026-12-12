@@ -11,6 +11,10 @@ global color
 global print_dec32
 global ctrl_flag
 
+global shift_flag
+global editor_mode
+global extended_input
+
 global cursor_pos
 global cursor_init
 
@@ -25,6 +29,10 @@ section .data
 	ctrl_flag db 0
 	e0_flag db 0
 	scan_code db 0
+	
+	shift_flag db 0
+	editor_mode db 0
+	extended_input db 0
 
 	cluster_high dd 0
 	cluster_low dd 0
@@ -508,40 +516,60 @@ input:
     push ds
     push es
     in al, 0x60
-
     cmp al, 0xE0
     je .set_e0
-
     cmp byte [e0_flag], 1
     je .handle_extended
-
-    ; Обычные клавиши
+    
+    ; Shift
+    cmp al, 0x2A
+    je .shift_on
+    cmp al, 0x36
+    je .shift_on
+    cmp al, 0xAA
+    je .shift_off
+    cmp al, 0xB6
+    je .shift_off
+    
+    ; Ctrl
     cmp al, 0x1D
     je .ctrl_on
     cmp al, 0x9D
     je .ctrl_off
-
     mov [keyboard_input], al
     jmp .eoi
-
+    
 .set_e0:
     mov byte [e0_flag], 1
     jmp .eoi
-
-.handle_extended:
-    mov byte [e0_flag], 0 
     
+.handle_extended:
+    mov byte [e0_flag], 0
+    cmp byte [editor_mode], 0
+    jne .ext_to_editor
     call .udlr
     jmp .eoi
-
+    
+.ext_to_editor:
+    mov [extended_input], al
+    jmp .eoi
+    
+.shift_on:
+    mov byte [shift_flag], 1
+    jmp .eoi
+    
+.shift_off:
+    mov byte [shift_flag], 0
+    jmp .eoi
+    
 .ctrl_on:
     mov byte [ctrl_flag], 1
     jmp .eoi
-
+    
 .ctrl_off:
     mov byte [ctrl_flag], 0
     jmp .eoi
-
+    
 .eoi:
     mov al, 0x20
     out 0x20, al
@@ -945,9 +973,10 @@ write_sector_lba48:
     pop es
     pop edi
     pop esi
-    pop dx
-    pop cx
-    pop bx
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
     add sp, 2
     stc
     ret

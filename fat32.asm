@@ -130,6 +130,10 @@ section .bss
     
     alignb 16
     start_fat resb 512
+    
+    dta_dir resd 1        ; кластер каталога
+    dta_entry resd 1        ; найденная запись
+    dta_name resb 11       ; имя компонента в формате 8.3
 	
 section .text
 
@@ -738,97 +742,116 @@ info: ; структура каталога
 ; вход: eax – строка пути, выход: eax – указатель на DIR_ENTRY или 0
 dir_to_adress:
     pushad
+    cld
     mov esi, eax
-    mov edi, root_cluster
+    mov dword [dta_dir], root_cluster
+    mov dword [dta_entry], 0
 
-.next:
+.skip_slash:
     cmp byte [esi], '/'
-    jne .parse
+    jne .start
     inc esi
-    jmp .next
+    jmp .skip_slash
 
-.parse:
+.start:
     cmp byte [esi], 0
-    jne .not_root
+    je .root
+
+; очередной компонент пути -> 11 байт 8.3 в dta_name
+.component:
+    mov edi, dta_name
+    mov ecx, 11
+    mov al, ' '
+    rep stosb
+    mov edi, dta_name
+    xor ecx, ecx
+
+.name_loop:
+    mov al, [esi]
+    test al, al
+    jz .name_done
+    cmp al, '/'
+    je .name_done
+    cmp al, '.'
+    je .ext_part
+    cmp ecx, 8
+    jae .name_skip
+    stosb
+    inc ecx
+    
+.name_skip:
+    inc esi
+    jmp .name_loop
+
+.ext_part:
+    inc esi
+    mov edi, dta_name + 8
+    xor ecx, ecx
+    
+.ext_loop:
+    mov al, [esi]
+    test al, al
+    jz .name_done
+    cmp al, '/'
+    je .name_done
+    cmp ecx, 3
+    jae .ext_skip
+    stosb
+    inc ecx
+    
+.ext_skip:
+    inc esi
+    jmp .ext_loop
+
+.name_done:
+    mov edx, dta_name
+    mov edi, [dta_dir]
+    call find_in_dir
+    test eax, eax
+    jz .fail
+    mov [dta_entry], eax
+
+    ; компонент последний
+    cmp byte [esi], '/'
+    jne .done_ok
+    inc esi
+    cmp byte [esi], 0
+    je .done_ok
+
+    ; не последний — каталог
+    mov ebx, eax
+    test byte [ebx + DIR_ENTRY.attr], 0x10
+    jz .fail
+    movzx ecx, word [ebx + DIR_ENTRY.cluster_high]
+    shl ecx, 16
+    movzx edx, word [ebx + DIR_ENTRY.cluster_low]
+    or ecx, edx
+    cmp ecx, 2
+    jb .fail
+    
+    mov [dta_dir], ecx
+    jmp .component
+
+; корень — синтетическая запись
+.root:
     mov eax, root_entry
     mov byte [eax], '/'
     mov byte [eax + 11], 0x10
     mov word [eax + 20], 0
-    mov word [eax + 26], 2
+    mov word [eax + 26], root_cluster
     mov dword [eax + 28], 0
-    jmp .return_entry
+    jmp .done
 
-.not_root:
-	sub esp, 16
-	mov edx, esp
-	mov [esp + 12], edi ; номер кластера каталога
-	mov edi, edx
-	mov ecx, 11
-	mov al, ' '
-	cld
-	rep stosb
-	mov edi, edx
-	xor ecx, ecx
-	mov ebx, esi
-
-.copy_name:
-    cmp byte [ebx], 0
-    je .done_name
-    cmp byte [ebx], '/'
-    je .done_name
-    cmp byte [ebx], '.'
-    je .ext
-    cmp ecx, 8
-    jae .skip_name
-    mov al, [ebx]
-    stosb
-    inc ecx
+.done_ok:
+    mov eax, [dta_entry]
     
-.skip_name:
-    inc ebx
-    jmp .copy_name
+.done:
+    mov [esp + 28], eax
+    popad
+    ret
 
-.ext:
-    inc ebx
-    lea edi, [edx + 8]
-    xor ecx, ecx
-
-.copy_ext:
-    cmp byte [ebx], 0
-    je .done_name
-    cmp byte [ebx], '/'
-    je .done_name
-    cmp ecx, 3
-    jae .skip_ext
-    mov al, [ebx]
-    stosb
-    inc ecx
-    
-.skip_ext:
-    inc ebx
-    jmp .copy_ext
-
-.done_name:
-	mov esi, ebx
-	mov edi, [esp + 12]
-	push esi
-	call find_in_dir
-	pop esi
-
-.not_found:
-    add esp, 12
-
-.error:
-    mov dword [var_type_out], 40
-    call output
-    mov dword [var_type_out], 0
+.fail:
     xor eax, eax
-    jmp .return_entry
-
-.found_last:
-    add esp, 12
-    
-.return_entry:
     mov [esp + 28], eax
     popad
     ret
