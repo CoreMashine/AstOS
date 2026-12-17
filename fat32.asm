@@ -1063,7 +1063,7 @@ write_cluster:
     mov edx, SECTORS_PER_CLUSTER
 
 .loop:
-    mov [cluster_low],  ebx
+    mov [cluster_low], ebx
     mov dword [cluster_high], 0
 
     call write_sector_lba48

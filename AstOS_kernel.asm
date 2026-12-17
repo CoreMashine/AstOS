@@ -34,6 +34,7 @@ extern edit_file
 extern ctrl_flag
 
 extern cluster_buffer
+extern write_cluster
 
 extern fat_init
 extern fat_flush
@@ -96,6 +97,8 @@ VIDEO_MEM equ 0xB8000
 MOUNT_MAX equ 8 ; максимум подключаемых дисков
 
 RM_CODE_SEL equ 0x18
+
+INPUT_MAX equ 255
 
 struc mount_entry
     .present    resb 1     ; 1 = запись валидна
@@ -200,6 +203,7 @@ section .data
 	listdisk_str db 'listdisk',0
 	execute_str db 'execute ',0
 	color_str db 'color ',0
+	hexwrite_str db 'hexwrite ',0
 	deamon_on_tafas_str db 'deamon-tafas-on',0
 	deamon_off_tafas_str db 'deamon-tafas-off',0
 	
@@ -207,6 +211,7 @@ section .data
     pm1b_port dw 0          ; порт PM1b_CNT
     slp_typa  db 0          ; значение SLP_TYPa из FADT
     slp_typb  db 0          ; значение SLP_TYPb из FADT
+    slp_valid db 0          ; 1 = \_S5 найден и распарсен
     
     if_live_usb db 0
     drive_params:
@@ -236,7 +241,6 @@ section .data
     boot_part_start  dd 0
     tafas_part_start dd 0
 
-
 	read_remain  dd 0
 	read_buf     dd 0
 	read_start   dd 0
@@ -245,6 +249,9 @@ section .data
 	pm_saved_esp dd 0
 	pm_saved_gdtr times 6 db 0
 	pm_saved_idtr times 6 db 0
+	
+	pm_saved_regs times 7 dd 0
+	pm_pic_mask db 0, 0
 
 	; GDT для RM↔PM перехода
 	rm_gdt:
@@ -269,6 +276,10 @@ section .bss
     big_stack_top resd 1
     
     fd_table resb FD_MAX * 8
+	exec_buffer resb 65536
+	
+	hw_cluster resd 1
+	hw_size resd 1
 
 section .text
 	global _start
@@ -311,7 +322,16 @@ kernel_init:
     
     call check_file_system
 
-    mov [now_directory], '/'
+    mov eax, mount_table
+    mov byte [eax + mount_entry.present], 1
+    movzx ecx, byte [fs_type]
+    mov [eax + mount_entry.fs_type], cl
+    mov byte [eax + mount_entry.mp_len], 1
+    mov byte [eax + mount_entry.mp], '/'
+    mov byte [eax + mount_entry.mp + 1], 0
+    mov dword [active_mount], 0
+
+    mov dword [now_directory], '/'
     mov byte [now_directory+1], 0
     
     cmp byte [fs_type], 0
@@ -336,29 +356,12 @@ check_file_system:
     push ds
     push es
 
-    ; FAT32
-    mov eax, [boot_part_start]
-    test eax, eax
-    jz .cfs_try_tafas
+    mov byte [fs_type], 2               ; неизвестно
 
-    mov [cluster_low], eax
-    mov dword [cluster_high], 0
-    mov edi, fs_superblock
-    call read_sector_lba48
-
-    cmp word [fs_superblock + 510], 0xAA55
-    jne .cfs_try_tafas
-    cmp dword [fs_superblock + 0x52], 'FAT3'
-    jne .cfs_try_tafas
-    cmp dword [fs_superblock + 0x56], '2   '
-    jne .cfs_try_tafas
-
-    call fat_init
-
-.cfs_try_tafas:
+    ; Проверка TAFAS
     mov eax, [tafas_part_start]
     test eax, eax
-    jz .cfs_only_fat32
+    jz .cfs_try_fat32
 
     mov [cluster_low], eax
     mov dword [cluster_high], 0
@@ -366,23 +369,32 @@ check_file_system:
     call read_sector_lba48
 
     cmp dword [fs_superblock + 0], 'TAFA'
-    jne .cfs_only_fat32
+    jne .cfs_try_fat32
     cmp byte  [fs_superblock + 4], 'S'
-    jne .cfs_only_fat32
+    jne .cfs_try_fat32
 
-    mov byte [fs_type], 1             ; TAFAS — основная
+    mov byte [fs_type], 1               ; TAFAS
     jmp .cfs_done
 
-.cfs_only_fat32:
-    ; TAFAS нет — на FAT32
-    cmp byte [fs_type], 2             ; 2 = не найден (по умолчанию)
-    jne .cfs_done                     ; fat_init уже сработал. fs_type=0 не факт
-    
-    ; проверить FAT32
+.cfs_try_fat32:
     mov eax, [boot_part_start]
     test eax, eax
     jz .cfs_unknown
-    mov byte [fs_type], 0             ; FAT32 основная
+
+    mov [cluster_low], eax
+    mov dword [cluster_high], 0
+    mov edi, fs_superblock
+    call read_sector_lba48
+
+    cmp word [fs_superblock + 510], 0xAA55
+    jne .cfs_unknown
+    cmp dword [fs_superblock + 0x52], 'FAT3'
+    jne .cfs_unknown
+    cmp dword [fs_superblock + 0x56], '2   '
+    jne .cfs_unknown
+
+    call fat_init
+    mov byte [fs_type], 0               ; FAT32
     jmp .cfs_done
 
 .cfs_unknown:
@@ -394,7 +406,6 @@ check_file_system:
     popa
     
     mov ecx, 1000000
-    
 .loop_err_poff:
     dec ecx
     jnz .loop_err_poff
@@ -461,25 +472,32 @@ kernel:
     jnz .clear_and_ret
     cmp al, 0x39
     ja  .clear_and_ret            ; выше Space
-
     mov ebx, eax                  ; EBX = scancode
-
+    
     ; непечатные
     cmp bl, 0x1C                  ; Enter
     je  .enter
     cmp bl, 0x0E                  ; Backspace
     je  .backspace
-
+    
     ; обычные
     movzx eax, byte [scancode_to_ascii + ebx]
+    cmp byte [shift_flag], 0      ; Shift — вторая таблица
+    je .no_shift
+    
+    movzx eax, byte [scancode_to_ascii_shift + ebx]
+    
+.no_shift:
     test al, al
-    jz  .clear_and_ret            ; непечатный
-
-    movzx ebx, byte [len_buffer]
-    mov [buffer_input + ebx], al
+    jz .clear_and_ret            ; непечатный
+    
+    movzx edx, byte [len_buffer]  ; edx = длина
+    cmp edx, INPUT_MAX
+    
+    jae .clear_and_ret            ; буфер полон
+    mov [buffer_input + edx], al
     inc byte [len_buffer]
-    ; fallthrough в .clear_and_ret
-
+    
     call print_char               ; EDI = курсор, AL = символ
     
 .clear_and_ret:
@@ -541,7 +559,7 @@ kernel:
 	cmp byte [buffer_input], 109 ; m
 	je .move_compose
 	cmp byte [buffer_input], 104 ; h
-	je .help_compose
+	je .h_compose
 	cmp byte [buffer_input], 101 ; e
 	je .execute_compose
 	cmp byte [buffer_input], 108 ; l
@@ -562,6 +580,13 @@ kernel:
     je .co_compose
     cmp byte [buffer_input + 1], 'l'
     je .clear_compose
+    jmp .unknown_command
+
+.h_compose:
+    cmp byte [buffer_input + 2], 'x'
+    je .hexwrite_compose
+    cmp byte [buffer_input + 2], 'l'
+    je .help_compose
     jmp .unknown_command
 
 .co_compose:
@@ -612,6 +637,20 @@ kernel:
     pop edi
     pop esi
     je .open
+    jmp .unknown_command
+    
+.hexwrite_compose:
+    push esi
+    push edi
+    push ecx
+    mov esi, buffer_input
+    mov edi, hexwrite_str
+    mov ecx, 9
+    repe cmpsb
+    pop ecx
+    pop edi
+    pop esi
+    je .hexwrite
     jmp .unknown_command
 
 .color_compose:
@@ -931,48 +970,61 @@ kernel:
 	mov ebx, eax
 	call delete
 	ret
-    
+
 .go:
     mov esi, oper_directory_1        ; путь из аргумента
     call find_mount_for_path
-
     cmp eax, 0xFFFFFFFF
     je .go_no_mount                  ; путь не принадлежит ни одному диску
-
+    
     cmp eax, [active_mount]
     je .go_same_disk                 ; уже на нём
-
-    mov ecx, eax
-    ; call set_active_mount            ; переключиться TODO
-    test eax, eax
-    jz .go_no_mount
+    
+    mov [active_mount], eax          ; переключить активный mount
 
 .go_same_disk:
     add esi, edx                     ; отрезать префикс mp
+    cmp byte [esi], 0                ; если путь пустой (go /)
+    je .go_root
+    
     mov eax, esi
-    call dir_to_adress               ; резолвить остаток от корня активного диска
-
-   test eax, eax
+    call dir_to_adress
+    test eax, eax
     jz .go_no_mount
-
+    
+    cmp byte [fs_type], 1
+    je .go_check_tafas
+    
+    ; FAT32: DIR_ENTRY.attr (offset 11), бит 4 = подкаталог
     test byte [eax + DIR_ENTRY.attr], 0x10
     jz .go_not_dir
-
-    ; сохранить полный путь (с префиксом) в now_directory
+    jmp .go_set_dir
+    
+.go_check_tafas:
+    ; TAFAS: memtable_node.flags (offset 24), бит 4 = подкаталог
+    test byte [eax + 24], 0x10
+    jz .go_not_dir
+    
+.go_set_dir:
+    ; сохранить полный путь в now_directory
     mov esi, oper_directory_1
     mov edi, now_directory
     mov ecx, 64
     rep movsd
-
     ret
-    
+
+.go_root:
+    mov dword [now_directory], '/'
+    mov byte [now_directory+1], 0
+    ret
+
 .go_not_dir:
-    mov dword [var_type_out], 8     ; "не папка"
+    mov dword [var_type_out], 8      ; "не папка"
     call output
     jmp .clear_and_ret
 
 .go_no_mount:
-    mov dword [var_type_out], 83
+    mov dword [var_type_out], 83     ; "Specified directory does not exist"
     call output
     jmp .clear_and_ret
     
@@ -982,6 +1034,7 @@ kernel:
 	mov ecx, 256
 	shr ecx, 2
 	rep movsd
+	
     call read_dir
     ret
     
@@ -1142,6 +1195,192 @@ kernel:
     	call output
 	jmp .clear_and_ret
 
+.hexwrite:
+    mov edx, 2
+    call .take_inp
+    
+    cmp byte [fs_type], 1
+    je .hw_tafas
+
+    push ebp
+    push ebx
+    push esi
+    push edi
+
+    mov eax, oper_directory_1
+    call dir_to_adress
+    test eax, eax
+    jz .hw_not_found
+
+    ; стартовый кластер
+    mov ebx, eax
+    movzx ecx, word [ebx + DIR_ENTRY.cluster_high]
+    shl ecx, 16
+    movzx eax, word [ebx + DIR_ENTRY.cluster_low]
+    or ecx, eax
+    
+    mov [hw_cluster], ecx
+    test ecx, ecx
+    jz .hw_empty
+
+	; call read_cluster - сохранить содержимое
+    ; затереть кластер
+    mov edi, cluster_buffer
+    xor eax, eax
+    mov ecx, 1024
+    cld
+    rep stosd
+    
+    mov esi, oper_directory_2 ; второе слово
+    mov edi, cluster_buffer
+    xor edx, edx ; edx = счётчик байт
+    
+.hw_hex_loop:
+    cmp edx, 4092 ; дальше кластера не пишется (исправить TODO)
+    jae .hw_hex_done
+    mov al, [esi]
+    test al, al
+    
+    jz .hw_hex_done
+    call hex_nibble
+    shl al, 4
+    mov bl, al ; старший полубайт
+    
+    inc esi
+    mov al, [esi]
+    test al, al
+    jz .hw_store
+    call hex_nibble
+    
+    or bl, al
+    inc esi
+    
+.hw_store:
+    mov [edi + edx], bl
+    inc edx
+    jmp .hw_hex_loop
+
+.hw_hex_done:
+    mov [hw_size], edx
+    mov ecx, [hw_cluster]
+    call write_cluster ; cluster_buffer -> кластер
+    
+    mov eax, oper_directory_1
+    call dir_to_adress
+    test eax, eax
+    jz .hw_done
+    mov edx, [hw_size]
+    mov [eax + DIR_ENTRY.file_size], edx
+
+.hw_tafas:
+    push ebp
+    push ebx
+    push esi
+    push edi
+
+    mov eax, oper_directory_1
+    call dir_to_adress
+    test eax, eax
+    jz .hw_not_found
+
+    mov ebx, eax
+    ; Проверка. не директория
+    test byte [ebx + 24], 0x10
+    jnz .hw_not_found
+    
+    ; Указатель на кластер данных (offset 25)
+    mov eax, [ebx + 25]
+    test eax, eax
+    jz .hw_empty
+
+    mov [hw_cluster], eax
+
+    ; Прочитать исходный кластер, чтобы сохранить next-указатель (offset 4092)
+    mov ecx, eax
+    call read_cluster
+    mov eax, [cluster_buffer + 4092]
+    push eax
+
+    ; Очистить область данных (первые 4092 байта)
+    mov edi, cluster_buffer
+    xor eax, eax
+    mov ecx, 1023                       ; 1023 dword = 4092 байт
+    cld
+    rep stosd
+
+    ; Восстановить next-указатель
+    pop eax
+    mov [cluster_buffer + 4092], eax
+
+    ; Разбор hex-строки из oper_directory_2
+    mov esi, oper_directory_2
+    mov edi, cluster_buffer
+    xor edx, edx
+
+.hw_tafas_hex_loop:
+    cmp edx, 4092
+    jae .hw_tafas_hex_done
+    mov al, [esi]
+    test al, al
+    
+    jz .hw_tafas_hex_done
+    call hex_nibble
+    shl al, 4
+    mov bl, al
+    inc esi
+    mov al, [esi]
+    test al, al
+    
+    jz .hw_tafas_store
+    call hex_nibble
+    or bl, al
+    inc esi
+    
+.hw_tafas_store:
+    mov [edi + edx], bl
+    inc edx
+    jmp .hw_tafas_hex_loop
+
+.hw_tafas_hex_done:
+    mov [hw_size], edx
+
+    ; Записать кластер обратно
+    mov ecx, [hw_cluster]
+    call write_cluster
+
+    ; Обновить размер в memtable_node (offset 16)
+    mov eax, oper_directory_1
+    call dir_to_adress
+    test eax, eax
+    jz .hw_done
+    mov edx, [hw_size]
+    mov [eax + 16], edx
+
+.hw_done:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+.hw_not_found:
+    pop edi                     ; курсор вернуть ДО вывода сообщения
+    pop esi
+    pop ebx
+    pop ebp
+    mov dword [var_type_out], 4
+    call output
+    ret
+    
+.hw_empty:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    mov dword [var_type_out], 4
+    call output
+    ret
+    
 .size_disk:
 	cmp ebx, 8
 	jae .done_disk
@@ -1165,14 +1404,14 @@ kernel:
 	pop edi
 	
 	cmp byte [RM_CF], 0
-	jne .done_disk
+	jne .next_disk
 	mov eax, '0'
 	add eax, ebx
 	call print_char
 	
 	mov eax, ' '
 	call print_char
-	mov eax, [RM_PARAMS + 14]     ; LBA lo
+	mov eax, [RM_PARAMS + 16]     ; LBA lo
 	shr eax, 11                   ; LBA*512/1048576 = МБ
 	call print_dec32
 	
@@ -1182,8 +1421,10 @@ kernel:
 	call print_char
 	mov eax, 10
 	call print_char
-	inc ebx
-	jmp .size_disk
+	
+.next_disk:
+    inc ebx
+    jmp .size_disk
 
 .done_disk:
 	ret
@@ -1273,84 +1514,83 @@ clear:
     
 acpi_init:
     pushad
-
     ; Поиск RSDP
     mov esi, 0x000E0000
     mov ecx, 0x20000 / 16
     
 .search_rsdp:
-    ; первые 4 байта
     cmp dword [esi], 'RSD '
-    jne .check_lower
-    ; следующие 4 байта
-    cmp dword [esi + 4], 'PTR '
-    je .found_rsdp
-
-.check_lower:
-    cmp dword [esi], 'Rsd '
     jne .not_found
-    cmp dword [esi + 4], 'ptr '
-    je .found_rsdp
-
+    cmp dword [esi + 4], 'PTR '
+    jne .not_found
+    
+    ; контрольная сумма первых 20 байт
+    xor eax, eax
+    xor edx, edx
+    
+.sum_rsdp:
+    add al, [esi + edx]
+    inc edx
+    cmp edx, 20
+    jb .sum_rsdp
+    test al, al
+    jz .found_rsdp
+    
 .not_found:
     add esi, 16
     loop .search_rsdp
     jmp .fail_acpi
-
+    
 .found_rsdp:
     ; версия ACPI (смещение 15)
     mov al, [esi + 15]
     cmp al, 0
-    je .use_rsdt            ; ACPI 1.0 – только RSDT
-
-    ; ACPI 2.0+ – использовать XSDT (64-битный указатель по смещению 24)
-    mov eax, [esi + 24]     ; младшие 32 бита адреса XSDT
+    je .use_rsdt                ; ACPI 1.0 – только RSDT
+    ; ACPI 2.0+ – XSDT (64-битный указатель по смещению 24)
+    mov eax, [esi + 24]
     test eax, eax
-    jz .use_rsdt            ; XSDT недоступен
-    ; Проверка, что старшие 32 бита XSDT равны 0
+    jz .use_rsdt
+    
     mov edx, [esi + 28]
     test edx, edx
-    jnz .use_rsdt           ; адрес выше 4 ГБ
+    jnz .use_rsdt               ; адрес выше 4 ГБ
     jmp .have_xsdt
-
+    
 .use_rsdt:
-    mov eax, [esi + 16]     ; RSDT адрес (32 бита)
+    mov eax, [esi + 16]         ; RSDT адрес
     test eax, eax
     jz .fail_acpi
-
-    ; RSDT (32-битные записи)
     mov ebx, eax
     cmp dword [ebx], 'RSDT'
     jne .fail_acpi
-    mov ecx, [ebx + 4]      ; длина
+    mov ecx, [ebx + 4]
     sub ecx, 36
-    shr ecx, 2              ; каждая запись 4 байта
+    shr ecx, 2                  ; запись 4 байта
     add ebx, 36
-
+    
 .search_fadt_rsdt:
-    mov eax, [ebx]          ; адрес таблицы (32 бита)
+    mov eax, [ebx]
     cmp dword [eax], 'FACP'
     je .found_fadt
     add ebx, 4
     loop .search_fadt_rsdt
     jmp .fail_acpi
-
+    
 .have_xsdt:
-    ;Работа с XSDT (64-битные записи)
-    mov ebx, eax            ; eax уже содержит младшие 32 бита адреса XSDT
+    mov ebx, eax
     cmp dword [ebx], 'XSDT'
     jne .fail_acpi
-    mov ecx, [ebx + 4]      ; длтина
+    mov ecx, [ebx + 4]
     sub ecx, 36
-    shr ecx, 3              ; каждая запись 8 байт
+    shr ecx, 3                  ; запись 8 байт
     add ebx, 36
-
+    
 .search_fadt_xsdt:
-    mov eax, [ebx]          ; младшие 32 бита адреса таблицы
-    ; старшие 32 бита
+    mov eax, [ebx]
     mov edx, [ebx + 4]
     test edx, edx
-    jnz .skip_entry_xsdt    ; записи с адресом выше 4 ГБ
+    jnz .skip_entry_xsdt
+    
     cmp dword [eax], 'FACP'
     je .found_fadt
     
@@ -1358,22 +1598,226 @@ acpi_init:
     add ebx, 8
     loop .search_fadt_xsdt
     jmp .fail_acpi
-
+    
 .found_fadt:
-    ; сохранение портов и SLP_TYP
-    mov dx, [eax + 64]      ; PM1a_CNT
+    mov ebx, eax                ; ebx = FADT
+    ; PM1a_CNT / PM1b_CNT (GAS, порт в младших 16 битах)
+    mov dx, [ebx + 64]
     mov [pm1a_port], dx
-    mov dx, [eax + 66]      ; PM1b_CNT
+    mov dx, [ebx + 68]
     mov [pm1b_port], dx
-
-    ; SLP_TYPa (смещение 106) и SLP_TYPb (смещение 107)
-    mov dl, [eax + 106]
-    mov [slp_typa], dl
-    mov dl, [eax + 107]
-    mov [slp_typb], dl
-
+    
+    ; включить ACPI, если SCI_EN = 0
+    mov dx, [pm1a_port]
+    test dx, dx
+    jz .get_s5
+    in ax, dx
+    test ax, 1
+    jnz .get_s5
+    
+    mov edx, [ebx + 48]         ; SMI_CMD
+    test edx, edx
+    jz .get_s5
+    movzx eax, byte [ebx + 52]  ; ACPI_ENABLE
+    
+    test al, al
+    jz .get_s5
+    out dx, al
+    mov ecx, 100000
+    
+.wait_sci:
+    mov dx, [pm1a_port]
+    in ax, dx
+    test ax, 1
+    jnz .get_s5
+    dec ecx
+    jnz .wait_sci
+    
+.get_s5:
+    ; SLP_TYP лежит в пакете \_S5 в DSDT
+    mov esi, [ebx + 40]         ; DSDT
+    test esi, esi
+    jz .fail_acpi
+    call acpi_parse_s5
+    
 .fail_acpi:
     popad
+    ret
+
+; esi = DSDT -> slp_typa / slp_typb / slp_valid
+acpi_parse_s5:
+    pushad
+    mov ecx, [esi + 4]          ; длина таблицы
+    cmp ecx, 36
+    jbe .out
+    sub ecx, 36
+    add esi, 36                 ; за заголовок, в AML
+    
+.scan:
+    cmp ecx, 8
+    jb .out
+    cmp dword [esi], '_S5_'
+    je .try_pkg
+    
+.next_byte:
+    inc esi
+    dec ecx
+    jmp .scan
+    
+.try_pkg:
+    cmp byte [esi + 4], 0x12    ; PackageOp
+    jne .next_byte
+    add esi, 5                  ; имя + PackageOp
+    ; PkgLength: 1..4 байта
+    movzx eax, byte [esi]
+    
+    mov dl, al
+    shr dl, 6
+    and dl, 3                   ; сколько ещё байт длины
+    inc esi
+    movzx edx, dl
+    add esi, edx
+    movzx eax, byte [esi]       ; NumElements
+    
+    inc esi
+    cmp al, 2
+    jb .out
+    call aml_number             ; SLP_TYPa
+    jc .out
+    mov [slp_typa], al
+    call aml_number             ; SLP_TYPb
+    jc .out
+    mov [slp_typb], al
+    mov byte [slp_valid], 1
+    
+.out:
+    popad
+    ret
+
+; esi -> eax = число, CF = 1 если формат не распознан
+aml_number:
+    movzx eax, byte [esi]
+    inc esi
+    
+    cmp al, 0x0A                ; BytePrefix
+    je .b
+    cmp al, 0x0B                ; WordPrefix
+    je .w
+    cmp al, 0x0C                ; DWordPrefix
+    je .d
+    cmp al, 0x00                ; ZeroOp
+    je .z
+    cmp al, 0x01                ; OneOp
+    je .o
+    
+    stc
+    ret
+    
+.b:
+    movzx eax, byte [esi]
+    inc esi
+    clc
+    ret
+    
+.w:
+    movzx eax, word [esi]
+    add esi, 2
+    clc
+    ret
+    
+.d:
+    mov eax, [esi]
+    add esi, 4
+    clc
+    ret
+    
+.z:
+    xor eax, eax
+    clc
+    ret
+    
+.o:
+    mov eax, 1
+    clc
+    ret
+
+poweroff:
+    call deamon
+    
+    cli                         ; запретить прерывания
+    
+    ; PM1a_CNT
+    mov dx, [pm1a_port]
+    test dx, dx
+    jz .try_pm1b
+    
+    in ax, dx
+    and ax, ~((7 << 10) | (1 << 13))   ; очистить SLP_TYP и SLP_EN
+    movzx ecx, byte [slp_typa]
+    
+    and ecx, 7                  ; SLP_TYP — только 3 бита
+    shl ecx, 10
+    or ax, cx
+    or ax, 0x2000               ; SLP_EN
+    out dx, ax
+    
+.try_pm1b:
+    mov dx, [pm1b_port]
+    test dx, dx
+    jz .wait_off
+    in ax, dx
+    and ax, ~((7 << 10) | (1 << 13))
+    movzx ecx, byte [slp_typb]
+    
+    and ecx, 7
+    shl ecx, 10
+    or ax, cx
+    or ax, 0x2000
+    out dx, ax
+    
+.wait_off:
+    ; дать чипсету время
+    mov ecx, 0x200000
+    
+.wait_loop:
+    dec ecx
+    jnz .wait_loop
+    ; \_S5 не распарсен — типовые SLP_TYP на том же порту
+    cmp byte [slp_valid], 0
+    jne .no_acpi
+    mov dx, [pm1a_port]
+    
+    test dx, dx
+    jz .no_acpi
+    call .po_typ
+    
+.no_acpi:
+    ; фолбэк только если ACPI вообще не дал портов
+    cmp word [pm1a_port], 0
+    jne .done_poweroff
+    cmp word [pm1b_port], 0
+    jne .done_poweroff
+    
+    ; проверка эмуляторов
+    mov dx, 0x604               ; QEMU
+    call .po_typ
+    
+    mov dx, 0xB004              ; Bochs / старый QEMU
+    call .po_typ
+    
+    mov dx, 0x4004              ; VirtualBox
+    call .po_typ
+    
+.done_poweroff:
+    hlt
+    jmp .done_poweroff
+
+; dx = порт PM1_CNT: попробовать SLP_TYP 0 и 5
+.po_typ:
+    mov ax, 0x2000
+    out dx, ax
+    mov ax, 0x2000 | (5 << 10)
+    out dx, ax
     ret
     
 check_usb:
@@ -1470,31 +1914,32 @@ find_mount_for_path:
     push ecx
     push edi
     push ebp
-
+    
     mov ebp, 0xFFFFFFFF
+    
     xor edx, edx
-
     xor ecx, ecx
     
 .loop:
     cmp ecx, MOUNT_MAX
     jge .done
-
     mov ebx, ecx
+    
     imul ebx, mount_entry_size
     add ebx, mount_table
-
     cmp byte [ebx + mount_entry.present], 0
     je .next
-
+    
     movzx edi, byte [ebx + mount_entry.mp_len]
     test edi, edi
     jz .next
+    
     cmp edi, edx
     jbe .next
-
+    
     push ecx
     push esi
+    
     lea edi, [ebx + mount_entry.mp]
     movzx ecx, byte [ebx + mount_entry.mp_len]
     
@@ -1502,34 +1947,54 @@ find_mount_for_path:
     mov al, [esi]
     cmp al, [edi]
     jne .cmp_fail
+    
     inc esi
     inc edi
     dec ecx
+    
     jnz .cmp_loop
-
     mov al, [esi]
     test al, al
     jz .prefix_ok
     cmp al, '/'
     jne .cmp_fail
-
+    
 .prefix_ok:
     pop esi
     pop ecx
     mov ebp, ecx
     movzx edx, byte [ebx + mount_entry.mp_len]
     jmp .next
-
+    
 .cmp_fail:
+    ; Специальная обработка для корня
+    cmp byte [ebx + mount_entry.mp_len], 1
+    jne .real_fail
+    cmp byte [ebx + mount_entry.mp], '/'
+    jne .real_fail
+    
+    mov al, [esi]
+    cmp al, '/'
+    je .root_match
+    
+.real_fail:
     pop esi
     pop ecx
-
+    
 .next:
     inc ecx
     jmp .loop
-
+    
+.root_match:
+    pop esi
+    pop ecx
+    mov ebp, ecx
+    mov edx, 1  ; длина "/"
+    jmp .next
+    
 .done:
     mov eax, ebp
+    
     pop ebp
     pop edi
     pop ecx
@@ -1538,9 +2003,9 @@ find_mount_for_path:
     
 ; eax - указатель на начало файла
 x_file_run:
-	cmp [fs_type], 1
+	cmp byte [fs_type], 1
 	je .tafas_x_cmp
-	cmp [fs_type], 0
+	cmp byte [fs_type], 0
 	je .fat32_x_cmp
 	
 	mov dword [var_type_out], 40
@@ -1549,19 +2014,37 @@ x_file_run:
     ret
 	
 .tafas_x_cmp:
-	; установить zf в позицию  флага "исполняемый" на данном файле
-	; jz .ret_c
-	call load_node
-	mov eax, edi
+	; EAX = memtable_node*
+	test eax, eax
+	jz .ret_c
+	
+	; flags: offset 24, bit 6 = executable
+	test byte [eax + 24], 0x40
+	jz .ret_c
+	
+	; Загрузить содержимое через tafas_read в exec_buffer
+	mov ecx, exec_buffer
+	mov edx, 65536
+	xor esi, esi                    ; offset = 0
+	call tafas_read
+	
+	test eax, eax
+	jz .ret_c
+	mov eax, exec_buffer
 	jmp .run
 	
 .fat32_x_cmp:
-	mov ebx, [eax + 11]
-	and ebx, 0x40
-	jz .ret_c
-	add eax, 32
-	jmp .run
-
+    test eax, eax
+    jz .ret_c
+    mov ebx, [eax + 11]
+    and ebx, 0x40
+    jz .ret_c
+    
+    call load_file_to_buffer
+    test eax, eax
+    jz .ret_c
+    jmp .run
+    
 .ret_c:
 	ret
 
@@ -1570,16 +2053,164 @@ x_file_run:
     call run_program
     ret
 
+; eax = DIR_ENTRY* -> eax = адрес загруженных байт (или 0)
+load_file_to_buffer:
+    cmp byte [fs_type], 1
+    je .tafas_load_file
+    
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+
+    mov edi, exec_buffer
+    mov ebx, [eax + DIR_ENTRY.file_size]
+    test ebx, ebx
+    jz .err
+    cmp ebx, 65536
+    ja .err
+
+    movzx ecx, word [eax + DIR_ENTRY.cluster_high]
+    shl ecx, 16
+    movzx edx, word [eax + DIR_ENTRY.cluster_low]
+    or ecx, edx
+
+.read_loop:
+    push ecx
+    push ebx
+    push edi
+    
+    call read_cluster
+    
+    pop edi
+    pop ebx
+    pop ecx
+
+    mov esi, cluster_buffer
+    mov edx, 4096
+    cmp ebx, edx
+    jae .full
+    mov edx, ebx
+    
+.full:
+    push ecx
+    
+    mov ecx, edx
+    rep movsb
+    
+    pop ecx
+    
+    sub ebx, edx
+    test ebx, ebx
+    jz .done
+
+    call fat_get
+    cmp eax, 0x0FFFFFF8
+    jae .done
+    mov ecx, eax
+    jmp .read_loop
+
+.done:
+    mov eax, exec_buffer
+    jmp .ret
+    
+.err:
+    xor eax, eax
+    
+.ret:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+
+.tafas_load_file:
+    test eax, eax
+    jz .tafas_err
+    push ecx
+    push edx
+    push esi
+    mov ecx, exec_buffer
+    mov edx, 65536
+    xor esi, esi
+    call tafas_read
+    pop esi
+    pop edx
+    pop ecx
+    test eax, eax
+    jz .tafas_err
+    mov eax, exec_buffer
+    ret
+    
+.tafas_err:
+    xor eax, eax
+    ret
+    
+; al = hex-символ -> al = значение 0..15
+hex_nibble:
+    cmp al, '0'
+    jb .hn_bad
+    
+    cmp al, '9'
+    jbe .hn_digit
+    
+    cmp al, 'A'
+    jb .hn_lower
+    
+    cmp al, 'F'
+    jbe .hn_upper
+    
+.hn_lower:
+    cmp al, 'a'
+    jb .hn_bad
+    cmp al, 'f'
+    ja .hn_bad
+    sub al, 'a' - 10
+    ret
+    
+.hn_upper:
+    sub al, 'A' - 10
+    ret
+    
+.hn_digit:
+    sub al, '0'
+    ret
+    
+.hn_bad:
+    xor al, al
+    ret
+
 pm_to_rm:
     mov [pm_saved_esp], esp
     pushfd
     cli
+    
     pop dword [pm_saved_eflags]
     sgdt [pm_saved_gdtr]
     sidt [pm_saved_idtr]
+
+    ; регистры поверх RM
+    mov [pm_saved_regs + 0],  eax
+    mov [pm_saved_regs + 4],  ebx
+    mov [pm_saved_regs + 8],  ecx
+    mov [pm_saved_regs + 12], edx
+    mov [pm_saved_regs + 16], esi
+    mov [pm_saved_regs + 20], edi
+    mov [pm_saved_regs + 24], ebp
+
+    ; маски PIC
+    in  al, 0x21
+    mov [pm_pic_mask], al
+    in  al, 0xA1
     
+    mov [pm_pic_mask + 1], al
+    mov al, 0xFF
+    out 0x21, al
+    out 0xA1, al
+
     mov [RM_CALLBACK], si ; адрес callback
-    
     cld
     ; RM-GDT в нижнюю память
     mov esi, rm_gdt
@@ -1590,7 +2221,6 @@ pm_to_rm:
     ; GDTR для Real Mode
     mov word  [RM_GDTR_PHYS], rm_gdt_end - rm_gdt - 1
     mov dword [RM_GDTR_PHYS + 2], RM_GDTR_PHYS + 6
-    
     lgdt [RM_GDTR_PHYS]
     
     ; код реального режима в нижнюю память
@@ -1652,6 +2282,13 @@ rm_to_pm:
 
 bits 32
 pm_resume:
+    mov ax, PM_DATA_SEL     ; из RM-GDT
+    mov ds, ax
+    
+    lgdt [pm_saved_gdtr]    ; вернуть GDT ядра
+    jmp PM_CODE_SEL:.cs_ok  ; перезагрузить CS
+    
+.cs_ok:
     mov ax, PM_DATA_SEL
     mov ds, ax
     mov es, ax
@@ -1661,12 +2298,27 @@ pm_resume:
     
     lidt [pm_saved_idtr]
     mov esp, [pm_saved_esp]
+    
+    ; маски PIC обратно
+    mov al, [pm_pic_mask]
+    out 0x21, al
+    mov al, [pm_pic_mask + 1]
+    out 0xA1, al
+    ; регистры обратно
+    
+    mov eax, [pm_saved_regs + 0]
+    mov ebx, [pm_saved_regs + 4]
+    mov ecx, [pm_saved_regs + 8]
+    mov edx, [pm_saved_regs + 12]
+    mov esi, [pm_saved_regs + 16]
+    mov edi, [pm_saved_regs + 20]
+    mov ebp, [pm_saved_regs + 24]
+    
     push dword [pm_saved_eflags]
     popfd
     ret
-
+    
 rm_blob_end:
-bits 32
 
 ; -> [big_stack_top] = 0.75 * top_of_available_RAM (выровнено вниз на 16)
 setup_big_stack:
@@ -2037,41 +2689,4 @@ read_file_fd:
     pop esi
     pop ebx
     ret
-
-poweroff:
-	call deamon
-    cli                     ; запретить прерывания
-
-    ; PM1a_CN
-    mov dx, [pm1a_port]
-    test dx, dx
-    jz .try_pm1b
-
-    in ax, dx               ; текущее значение
-    ; биты SLP_TYP (10-12) и SLP_EN (13)
-    and ax, ~((1 << 10) | (1 << 11) | (1 << 12) | (1 << 13))
-    ; SLP_TYPa и SLP_EN
-    movzx ecx, byte [slp_typa]
-    shl ecx, 10
-    or ax, cx
-    or ax, 0x2000 ; SLP_EN
-    out dx, ax
-
-.try_pm1b:
-    mov dx, [pm1b_port]
-    test dx, dx
-    jz .done_poweroff
-
-    in ax, dx
-    and ax, 0xFFFF
-    and ax, ~((1 << 10) | (1 << 11) | (1 << 12) | (1 << 13))
-    movzx ecx, byte [slp_typb]
-    shl ecx, 10
-    or ax, cx
-    or ax, 0x2000
-    out dx, ax
-
-.done_poweroff:
-    hlt
-    jmp .done_poweroff
 

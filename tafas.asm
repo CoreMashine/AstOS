@@ -17,6 +17,10 @@ BPT_INTERNAL_SIZE    equ 4536
 CLUSTER_SIZE         equ 4096
 FIRST_CLUSTER_OFFSET equ 0x1000
 
+CLUSTER_DATA_SIZE equ 4092          ; 4096 - 4 (место под next-указатель)
+CLUSTER_NEXT_OFF equ 4092          ; смещение next-указателя в кластере
+CLUSTER_END equ 0xFFFFFFFF    ; признак конца цепочки
+
 ; максимальное число ключей в одном узле
 BPT_M equ 254                       ; BPT_M = 2^n-1 либо менять xor esi, BPT_M
 BPT_MAX_KEYS equ BPT_M + 1          ; 255 — размер массивов
@@ -112,6 +116,8 @@ section .bss
     
     node_buf resb 4096
     cluster_buffer resb 4096
+    
+    adc_cur resd 1
 
 section .text
 
@@ -163,6 +169,8 @@ memtable_new:
 
     mov eax, [name]
     mov [ebx + memtable_node.name], eax
+	mov eax, [name + 4]
+	mov [ebx + memtable_node.name + 4], eax
 
     mov eax, [ext]
     and eax, 0x00FFFFFF
@@ -207,12 +215,14 @@ memtable_new:
     shr eax, 9
     ret
 
+; вход: eax = указатель на memtable_node (0 = no-op)
 delete_lsm:
-	push edi
-	mov edi, [current_id]
-	mov dword [eax + edi*4], 0
-	pop edi
-	ret
+    test eax, eax
+    jz .done
+    mov dword [eax + memtable_node.id], 0
+    
+.done:
+    ret
 
 
 
@@ -330,14 +340,35 @@ range:
     push edi
     push ecx
     push edx
-    mov esi, [edi + edx*4]         ; указатель на кластер (values 4 байта)
+    
+    mov eax, [edi + edx*4]               ; memtable_node*
+    test eax, eax
+    jz .rng_pop
+    
+    mov eax, [eax + memtable_node.ptr]   ; LBA данных, а не сама структура
+    test eax, eax
+    jz .rng_pop
+    
+    mov [cluster_low], eax
+    mov dword [cluster_high], 0
     mov edi, cluster_buffer
+    mov ecx, 8
+    
+.rng_rd:
+    push ecx
     push edi
-    mov ecx, 1024
-    cld
-    rep movsd
+    
+    call read_sector_lba48
+    
     pop edi
-    ; тут cluster_buffer содержит данные
+    pop ecx
+    
+    add dword [cluster_low], 1
+    add edi, 512
+    dec ecx
+    jnz .rng_rd
+    
+.rng_pop:
     pop edx
     pop ecx
     pop edi
@@ -467,52 +498,70 @@ merge_bp: ; ebx - левый, eax - правый, ecx - родитель
 	pop edi
 	ret
     
+; вход: ebx = лист, need_key = ключ
+; выход: eax = LBA кластера, cluster_buffer = первый сектор
 open_bp:
-    push edi
+    push ebx
+    push ecx
     push edx
     push esi
-    movzx esi, byte [ebx + bpt_leaf_node.n_keys]
-
-.open_bp_f:
+    push edi
+    
+    test ebx, ebx
+    jz .not_found
+    movzx esi, byte [ebx + bpt_leaf_node.n_keys]   ; esi = n
+    xor edx, edx                                   ; edx = индекс
+    
+.loop:
+    test esi, esi
+    jz .not_found
+    ; сравнение 64-битного ключа
     mov eax, [ebx + bpt_leaf_node.keys + edx*8 + 4]
     cmp eax, dword [need_key + 4]
-    jne .open_next
+    jne .next
+    
     mov eax, [ebx + bpt_leaf_node.keys + edx*8]
     cmp eax, dword [need_key]
-    je .final
-
-.open_next:
+    je .found
+    
+.next:
     inc edx
     dec esi
-    cmp esi, 0
-    jne .open_bp_f
-    pop esi
-    pop edx
-    pop edi
-    ret
-
-.final:
-    ; value — это RAM-указатель на memtable_node, LBA лежит в .ptr
+    jmp .loop
+    
+.found:
+    ; value — RAM-указатель на memtable_node, LBA лежит в .ptr
     mov eax, [ebx + bpt_leaf_node.values + edx*4]
     test eax, eax
-    jz .open_next
+    jz .not_found
+    
     mov eax, [eax + memtable_node.ptr]   ; LBA кластера файла
+    test eax, eax
+    jz .not_found
+    
+    mov [tmp_ptr], eax
     mov [cluster_low], eax
     mov dword [cluster_high], 0
     mov edi, cluster_buffer
     call read_sector_lba48
-
+    mov eax, [tmp_ptr]
+    jmp .out
+    
+.not_found:
+    xor eax, eax
+    
+.out:
+    pop edi
     pop esi
     pop edx
-    pop edi
+    pop ecx
+    pop ebx
     ret
 
-; buffer_name_deamon - имя -> создаёт запись и вставляет в B+
-; Вход: ebx = 0 (аллоцировать место) или ebx = указатель на данные
+; buffer_name_deamon - имя ebx = указатель или 0 (надо аллоцировать) -> создаёт запись и вставляет в B+
 new_record:
     pusha
 
-    ; Проверка ebx: если ноль, то место ищется, если не ноль - то по адресу ebx идет
     test ebx, ebx
     jnz .use_ebx
 
@@ -521,10 +570,37 @@ new_record:
     jz .fail
     mov ebx, edi
 
+    mov eax, [current_id]
+    mov [ebx + memtable_node.id], eax
+    inc dword [current_id]
+
+    ; имя
+    mov eax, [buffer_name_deamon]
+    mov [ebx + memtable_node.name], eax
+    mov eax, [buffer_name_deamon + 4]
+    mov [ebx + memtable_node.name + 4], eax
+
+    ; расширение
+    mov eax, [buffer_name_deamon + 8]
+    and eax, 0x00FFFFFF
+    mov [ebx + memtable_node.ext], eax
+
+    ; родитель / размер / флаги
+    mov eax, [id_parent]
+    mov [ebx + memtable_node.parent_id], eax
+    mov dword [ebx + memtable_node.size], 0
+    mov byte  [ebx + memtable_node.flags], 0
+
+    ; LBA кластера данных — по id
+    mov eax, [ebx + memtable_node.id]
+    dec eax
+    imul eax, CLUSTER_SIZE
+    add eax, FIRST_CLUSTER_OFFSET
+    shr eax, 9
+    mov [ebx + memtable_node.ptr], eax
+
 .use_ebx:
-    ; Ключ = 8 байт из buffer_name_deamon (имя)
     call make_83_key
-    ; Значение = указатель ebx
     mov eax, ebx
     call bpt_insert
 
@@ -976,6 +1052,7 @@ delete_bp: ; eax - указатель на родителя
     push edx
     push ecx
     push esi
+    push edi
 
     movzx edx, byte [eax + bpt_internal_node.n_keys]
     xor ecx, ecx
@@ -1017,6 +1094,7 @@ delete_bp: ; eax - указатель на родителя
     dec byte [eax + bpt_internal_node.n_keys]
 
 .not_found_del:
+	pop edi
     pop esi
     pop ecx
     pop edx
@@ -1222,27 +1300,54 @@ store_node:
     mov esi, node_buf
     call write_sector_lba48
     ret
-    
-; -> eax = LBA
+
+; -> eax = LBA (0 при ошибке)
 alloc_disk_cluster:
-	cld
-	mov [cluster_high], 0
-	mov dword [cluster_low], FIRST_CLUSTER_OFFSET / 512
-	mov edi, cluster_buffer
-
-.loop:
-	xor eax, eax
-	call read_sector_lba48
-	mov ecx, 128
-	repe scasd
-	test ecx, ecx
-	jz .done
-	inc dword [cluster_low]
-	jmp .loop
-
-.done:
-	mov eax, [cluster_low]
-	ret
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    
+    cld
+    mov dword [cluster_high], 0
+    mov dword [adc_cur], FIRST_CLUSTER_OFFSET / 512
+    
+.scan:
+    mov eax, [adc_cur]
+    add eax, 7                      ; последний сектор - next-указатель
+    mov [cluster_low], eax
+    mov edi, cluster_buffer
+    call read_sector_lba48
+    
+    cmp dword [cluster_buffer + 508], 0   ; 4092 - 3584
+    je .free
+    
+    inc dword [adc_cur]
+    cmp dword [adc_cur], 0xFFFF
+    jbe .scan
+    
+    xor eax, eax
+    jmp .out
+    
+.free:
+    mov dword [cluster_buffer + 508], CLUSTER_END
+    mov esi, cluster_buffer
+    mov eax, [adc_cur]
+    add eax, 7
+    mov [cluster_low], eax
+    mov dword [cluster_high], 0
+    call write_sector_lba48
+    
+    mov eax, [adc_cur]
+    
+.out:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
 	
 ; Вход:  buffer_name_deamon (11 байт: 8 имени + 3 расширения)
 ; Выход: ecx = key_low, edx = key_high
@@ -1362,64 +1467,152 @@ tafas_lookup:
 ; выход: eax = прочитано байт
 tafas_read:
     push ebx
-    push edi
     push ebp
-    push esi                        ; [esp+0] = offset
+    push edi
+    push esi
+    push eax                    ; [esp+12] = node*
+    push edx                    ; [esp+8]  = count
+    push ecx                    ; [esp+4]  = buf
+    push dword 0                ; [esp+0]  = total read
 
+    ; базовая проверка
+    mov eax, [esp+12]
     test eax, eax
     jz .zero
 
+    ; сколько реально можно прочитать: min(count, size - offset)
     mov ebx, [eax + memtable_node.size]
-    sub ebx, [esp]                  ; size - offset
+    sub ebx, [esp+16] ; size - offset
     jle .zero
+    mov edx, [esp+8] ; count
     cmp ebx, edx
-    jbe .have_cnt
+    jbe .cnt_ok
     mov ebx, edx
     
-.have_cnt:
+.cnt_ok:
     mov eax, [eax + memtable_node.ptr]
     test eax, eax
     jz .zero
 
-    ; читаем 8 секторов в node_buf
-    mov edi, node_buf
-    mov ebp, 8
+    mov esi, [esp+16]
     
-.sector:
+.seek:
+    cmp esi, CLUSTER_DATA_SIZE
+    jb .seek_done
+
     push eax
-    push ebp
-    push edi
+    push ebx
+    push esi
+
+    ; последний сектор текущего кластера (в нём next-pointer)
     mov [cluster_low], eax
     mov dword [cluster_high], 0
+    add dword [cluster_low], 7  ; сектор 7 = байты 3584..4095
+    mov edi, node_buf
     call read_sector_lba48
-    pop edi
-    pop ebp
-    pop eax
-    add edi, 512
-    inc eax
-    dec ebp
-    jnz .sector
 
-    ; копируем из node_buf+offset
+	pop esi
+    pop ebx
+    pop eax ; больше не нужен
+
+    mov eax, [node_buf + 508] ; next-pointer (4092 - 3584 = 508)
+
+    cmp eax, CLUSTER_END
+    je .zero ; цепочка кончилась раньше offset
+    test eax, eax
+    jz .zero ; невалидный указатель
+
+    sub esi, CLUSTER_DATA_SIZE
+    jmp .seek
+
+.seek_done:
+    ; eax = LBA текущего кластера
+    ; esi = offset внутри кластера (< 4092)
+    ; ebx = сколько всего прочитать
+    mov ebp, [esp+4]            ; ebp = куда писать
+
+.read_loop:
+    test ebx, ebx
+    jle .read_done
+
+    push eax
+    push ebx
+    push esi
+
+    mov [cluster_low], eax
+    mov dword [cluster_high], 0
+    mov edi, node_buf
+    mov ecx, 8
+    
+.sector_loop:
+    push ecx
+    call read_sector_lba48
+    pop ecx
+    add dword [cluster_low], 1
+    add edi, 512
+    dec ecx
+    jnz .sector_loop
+
+    pop esi
+    pop ebx
+    pop eax
+
+    mov ecx, CLUSTER_DATA_SIZE
+    sub ecx, esi
+    cmp ebx, ecx
+    jbe .take_small
+
+    jmp .do_copy
+    
+.take_small:
+    mov ecx, ebx ; оставшееся
+
+.do_copy:
+    push ecx ; take
+    push ebx ; remaining
+
+    mov edx, esi ; offset внутри кластера
+    mov edi, ebp ; куда
     mov esi, node_buf
-    add esi, [esp]
-    mov edi, ecx
-    mov ecx, ebx
-    mov eax, ecx
+    add esi, edx
+
     cld
     rep movsb
 
-    pop esi
-    pop ebp
-    pop edi
+    mov ebp, edi ; сдвиг выходного указателя
+
     pop ebx
-    ret
-    
+    pop ecx
+
+    sub ebx, ecx ; remaining -= take
+    add [esp+0], ecx ; total += take
+
+    test ebx, ebx
+    jle .read_done
+
+    ; переход 
+    mov eax, [node_buf + CLUSTER_NEXT_OFF]
+
+    cmp eax, CLUSTER_END
+    je .read_done ; конец цепочки
+    test eax, eax
+    jz .read_done ; невалидный указатель
+
+    xor esi, esi ; offset внутри нового кластера = 0
+    jmp .read_loop
+
+.read_done:
+    mov eax, [esp+0]
+    jmp .epilogue
+
 .zero:
     xor eax, eax
+
+.epilogue:
+    add esp, 16
     pop esi
-    pop ebp
     pop edi
+    pop ebp
     pop ebx
     ret
     
@@ -1489,7 +1682,7 @@ tafas_load:
 
     mov esi, heap_start_lsm
     mov edi, [heap_pos_lsm]
-    mov edx, 1
+    xor edx, edx
     
 .id_scan:
     cmp esi, edi
