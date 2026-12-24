@@ -105,9 +105,10 @@ VIDEO_MEM equ 0xB8000
 section .data
 	size dd 0
 	first_new_cluster dd 0
+	fat_found_cluster dd 0
 	dir_c db 3
 
-	buffer_folder_out db "[FOLDER] ", 0
+	buffer_folder_out db "[FOLD] ", 0
 	buffer_file_out db "[FILE] ", 0
 	
     fat_win_lba     dd 0xFFFFFFFF
@@ -714,6 +715,11 @@ delete:
     mov word [ebx + DIR_ENTRY.cluster_low], 0
     mov dword [ebx + DIR_ENTRY.file_size], 0
 
+	push edi
+	mov ecx, [fat_found_cluster]
+	call write_cluster
+	pop edi
+
     cmp edi, 0
     je .done
 
@@ -730,6 +736,7 @@ delete:
     jmp .free_loop
 
 .done:
+	call fat_flush
     ret
     
 info: ; структура каталога
@@ -909,7 +916,8 @@ find_in_dir:
     jmp .done
 
 .found:
-    mov eax, ebx
+	mov [fat_found_cluster], ebp    ; <-- добавить
+	mov eax, ebx
 
 .done:
     pop edi
@@ -927,13 +935,13 @@ give_cluster:
 change_perm:
 	mov eax, oper_directory_1
 	call dir_to_adress
-	cmp [oper_directory_2], "r"
+	cmp byte [oper_directory_2], "r"
 	je .r
-	cmp [oper_directory_2], "n"
+	cmp byte [oper_directory_2], "n"
 	je .n
-	cmp [oper_directory_2], "a"
+	cmp byte [oper_directory_2], "a"
 	je .a
-	cmp [oper_directory_2], "x"
+	cmp byte [oper_directory_2], "x"
 	je .x
 	
 	mov dword [var_type_out], 38
@@ -943,9 +951,9 @@ change_perm:
 	ret
 
 .a:
-	cmp [oper_directory_2 + 1], "l"
+	cmp byte [oper_directory_2 + 1], "l"
 	je .al
-
+	
 	mov dword [var_type_out], 38
     	call output
     	mov dword [var_type_out], 0
@@ -953,13 +961,9 @@ change_perm:
 	ret
 
 .al:
-	cmp [oper_directory_2 + 2], "l"
-	
-	mov dword [var_type_out], 38
-    	call output
-    	mov dword [var_type_out], 0
-    	
-	je .all
+    cmp byte [oper_directory_2 + 2], 'l'
+    jne .cp_bad
+    jmp .all
 	
 .n:
 	cmp [oper_directory_2 + 1], "a"
@@ -986,31 +990,49 @@ change_perm:
 	ret
 	
 .ro:
-	or [eax + DIR_ENTRY.attr], 0x01
-	ret
+    or byte [eax + DIR_ENTRY.attr], 0x01
+    jmp .cp_save
 
 .rw:
-	and [eax + DIR_ENTRY.attr], -2
-	ret
+    and byte [eax + DIR_ENTRY.attr], 0xFE
+    jmp .cp_save
 
 .na:
-	and [eax + DIR_ENTRY.attr], 0x10
-	or [eax + DIR_ENTRY.attr], 0x01
-	ret
+    and byte [eax + DIR_ENTRY.attr], 0x10
+    or byte [eax + DIR_ENTRY.attr], 0x01
+    jmp .cp_save
 
 .x:
-	or [eax + DIR_ENTRY.attr], 0x40
-	ret
+    or byte [eax + DIR_ENTRY.attr], 0x40
+    jmp .cp_save
 
 .all:
-	and [eax + DIR_ENTRY.attr], -2
-	or [eax + DIR_ENTRY.attr], 0x40
-	ret
-	
+    and byte [eax + DIR_ENTRY.attr], 0xFE
+    or byte [eax + DIR_ENTRY.attr], 0x40
+    jmp .cp_save
+
 .rx:
-	or [eax + DIR_ENTRY.attr], 0x01
-	or [eax + DIR_ENTRY.attr], 0x40
-	ret
+    or byte [eax + DIR_ENTRY.attr], 0x01
+    or byte [eax + DIR_ENTRY.attr], 0x40
+    jmp .cp_save
+    
+.cp_save:
+    mov  ecx, [dta_dir]           ; кластер каталога, где лежит запись
+    call write_cluster            ; cluster_buffer -> диск
+    
+    mov  dword [var_type_out], 21
+    call output
+    ret
+
+.cp_bad:
+    mov  dword [var_type_out], 38
+    call output
+    ret
+
+.cp_not_found:
+    mov  dword [var_type_out], 4
+    call output
+    ret
 	
 ; read_cluster – читает один кластер в cluster_buffer
 ; Вход: ecx – номер кластера

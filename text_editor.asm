@@ -43,6 +43,14 @@ extern editor_mode
 extern extended_input
 extern cursor_init
 
+extern fs_type
+extern tafas_read
+extern tafas_sync
+
+extern alloc_disk_cluster
+extern write_sector_lba48
+extern read_sector_lba48
+
 global edit_file
 
 VIDEO_MEM equ 0xB8000
@@ -63,6 +71,9 @@ section .bss
     edit_seen resb 1              ; 1 = курсор отрисован на текущем проходе
     edit_clr  resb 1              ; исходный атрибут цвета на время инверсии
     edit_col  resd 1              ; колонка курсора для Up/Down
+    
+    edit_node_ptr   resd 1        ; указатель на memtable_node для TAFAS
+	tafas_next_save resd 1        ; временное хранение next-указателя
 
 section .text
 
@@ -73,7 +84,12 @@ edit_file:
     cld
     test eax, eax
     jz .done
+		
+	cmp byte [fs_type], 1
+	je .init_tafas_te
+	jmp .init_fat32_te
 
+.init_fat32_te:
     sub eax, cluster_buffer
     mov [edit_off], eax
     mov eax, cluster_buffer
@@ -109,6 +125,27 @@ edit_file:
     mov ecx, [edit_len]
     rep movsb
     jmp .loaded
+
+.init_tafas_te:
+	mov [edit_node_ptr], eax
+	mov dword [edit_clus], 0
+	mov eax, [eax + 16] ; размер
+	cmp eax, 4092
+	ja .too_big
+	
+	mov [edit_len], eax
+	mov edi, edit_buf
+	mov ecx, 1024
+	xor eax, eax
+	cld
+	rep stosd
+	
+	mov eax, [edit_node_ptr]
+	mov ecx, edit_buf
+	mov edx, [edit_len]
+	xor esi, esi
+	call tafas_read
+	jmp .loaded
 
 .empty:
     mov dword [edit_len], 0
@@ -202,7 +239,7 @@ edit_file:
 ; вставка символа AL в позицию курсора
 .insert:
     mov ebx, [edit_len]
-    cmp ebx, 4096
+    cmp ebx, 4092
     jae .wait
     
     mov ecx, [edit_len]
@@ -563,6 +600,8 @@ edit_status:
 edit_save:
     pushad
     cld
+    cmp byte [fs_type], 1
+    je .tafas_save
 
     ; у нового файла кластера ещё нет
     mov ecx, [edit_clus]
@@ -626,3 +665,69 @@ edit_save:
     call output
     mov dword [var_type_out], 0
     jmp .done
+    
+.tafas_save:
+	mov eax, [edit_node_ptr]
+	test eax, eax
+	jz .fail
+	mov ebx, eax
+	mov eax, [ebx + 25] ; LBA
+	test eax, eax
+	jnz .have_tafas_clus
+	call alloc_disk_cluster
+	test eax, eax
+	jz .fail
+	mov [ebx + 25], eax
+	
+.have_tafas_clus:
+	mov [cluster_low], eax
+	mov dword [cluster_high], 0
+	mov edi, cluster_buffer
+	mov ecx, 8
+	
+.read_tafas_cluster:
+	push ecx
+	
+	call read_sector_lba48
+	add dword [cluster_low], 1
+	add edi, 512
+	
+	pop ecx
+	
+	dec ecx
+	jnz .read_tafas_cluster
+	mov eax, [cluster_buffer + 4092]
+	mov [tafas_next_save], eax
+	
+	mov esi, edit_buf
+	mov edi, cluster_buffer
+	mov ecx, 1023
+	cld
+	rep movsd
+	
+	mov eax, [tafas_next_save]
+	mov [cluster_buffer + 4092], eax
+	mov eax, [ebx + 25]
+	mov [cluster_low], eax
+	mov dword [cluster_high], 0
+	mov esi, cluster_buffer
+	mov ecx, 8
+	
+.write_tafas_cluster:
+	push ecx
+	
+	call write_sector_lba48
+	add dword [cluster_low], 1
+	add esi, 512
+	
+	pop ecx
+	
+	dec ecx
+	jnz .write_tafas_cluster
+	mov eax, [edit_len]
+	mov [ebx + 16], eax
+	
+	call tafas_sync
+	mov byte [edit_flag], 0
+	
+	jmp .done
