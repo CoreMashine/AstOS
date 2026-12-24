@@ -13,7 +13,7 @@ endstruc
 
 NODE_HDR             equ 32
 BPT_LEAF_SIZE        equ 4096
-BPT_INTERNAL_SIZE    equ 4536
+BPT_INTERNAL_SIZE    equ 3072
 CLUSTER_SIZE         equ 4096
 FIRST_CLUSTER_OFFSET equ 0x1000
 
@@ -58,6 +58,9 @@ extern write_sector_lba48
 extern cluster_low
 extern cluster_high
 
+extern oper_directory_1
+extern oper_directory_2
+
 extern init_deamon
 
 extern tafas_part_start
@@ -71,13 +74,28 @@ global tafas_init
 global tafas_lookup
 global tafas_read
 global tafas_load
+global tafas_rename
+
+global tafas_sync
 
 global take_adress_lsm
 global delete_lsm
 global new_record
 
+global tafas_read_dir
+global tafas_chdir
+global tafas_new
+global tafas_cur_dir
+
+global alloc_disk_cluster
+
+extern print_char
+
 section .data
-    current_id dd 1 ;текущий id lsm
+	tafas_cur_dir dd 1 ; id текущего каталога (1 = корень)
+	tn_flags dd 0
+	
+    current_id dd 2 ;текущий id lsm
     id_parent dd 1  ;id родителя лсм                 ; -1 - нет (корневой)
     
     id_find dq 1   ; id который надо найти б+
@@ -106,6 +124,19 @@ section .data
     copy_src dd 0
 	copy_dst_dir dd 0
 	copy_new dd 0
+	
+	root_node:
+    dd 1 ; id = 1
+    db '/       ' ; name[8]
+    dd 0 ; parent_id
+    dd 0 ; size
+    dd 0 ; ext
+    db 0x10 ; flags = каталог
+    dd 0 ; ptr
+    db 0,0,0 ; pad
+    
+    tafas_pfx_file db "[FILE] ", 0
+	tafas_pfx_dir  db "[FOLD] ", 0
 
 section .bss
     heap_start_lsm resb 0x640000   ; пул памяти
@@ -113,6 +144,7 @@ section .bss
     bpt_path resd 16      ; путь от корня к листу
     bpt_depth resd 1       ; текущая глубина
     buffer_name_deamon resb 11
+	tafas_path_tmp resb 256
     
     node_buf resb 4096
     cluster_buffer resb 4096
@@ -156,7 +188,7 @@ take_adress_lsm: ; -> edi - указатель на структуру
 ; вход id, name, ext (24 бита)
 ; выход eax = указатель или 0
 memtable_new:
-    pusha                           ; сохраняет EAX по смещению [esp+28]
+    pushad                           ; сохраняет EAX по смещению [esp+28]
 
     call take_adress_lsm
     test edi, edi
@@ -193,14 +225,14 @@ memtable_new:
 
 .fail:
     xor eax, eax
-    mov [esp+28], eax               ; 0 через popa
+    mov [esp+28], eax               ; 0 через popad
 
     mov dword [var_type_out], 46
     call output
     mov dword [var_type_out], 0
 
 .done:
-    popa
+    popad
     ret
 
 .read_lsm:
@@ -213,6 +245,7 @@ memtable_new:
     imul eax, CLUSTER_SIZE
     add eax, FIRST_CLUSTER_OFFSET
     shr eax, 9
+    add eax, [tafas_part_start]
     ret
 
 ; вход: eax = указатель на memtable_node (0 = no-op)
@@ -560,7 +593,7 @@ open_bp:
 
 ; buffer_name_deamon - имя ebx = указатель или 0 (надо аллоцировать) -> создаёт запись и вставляет в B+
 new_record:
-    pusha
+    pushad
 
     test ebx, ebx
     jnz .use_ebx
@@ -597,6 +630,7 @@ new_record:
     imul eax, CLUSTER_SIZE
     add eax, FIRST_CLUSTER_OFFSET
     shr eax, 9
+    add eax, [tafas_part_start]
     mov [ebx + memtable_node.ptr], eax
 
 .use_ebx:
@@ -612,7 +646,8 @@ new_record:
     mov dword [var_type_out], 0
 
 .done:
-    popa
+	mov [esp + 28], ebx
+    popad
     ret
 
 
@@ -869,7 +904,7 @@ bpt_split_leaf:
 ; Вход: esi = internal node с n_keys = BPT_M+1, ecx = индекс узла в bpt_path
 ; Выход: узел разбит, разделитель вставлен в родителя (при необходимости — рекурсия вверх)
 bpt_internal_split:
-    pusha
+    pushad
 
     mov [tmp_split_node], esi
     mov [tmp_split_idx], ecx
@@ -970,7 +1005,7 @@ bpt_internal_split:
     mov [eax + bpt_internal_node.children + 4], ebx
 
 .done:
-    popa
+    popad
     ret
 
 ; esi = internal node, ecx:edx = key (low:high), edi = new right child ->
@@ -1198,7 +1233,7 @@ go_cycle:
     
 ; edx - адрес, eax - адрес
 new_record_on_bp:
-    pusha
+    pushad
 
 	mov esi, eax
 	mov edi, buffer_name_deamon
@@ -1227,11 +1262,11 @@ new_record_on_bp:
     mov dword [var_type_out], 0
 
 .done:
-    popa
+    popad
     ret
     
 copy_bp:
-    pusha
+    pushad
     test eax, eax
     jz .done
 
@@ -1282,7 +1317,7 @@ copy_bp:
     call bpt_insert
 
 .done:
-    popa
+    popad
     ret
 	
 ; eax = LBA узла, ES:EDI = node_buf
@@ -1315,6 +1350,7 @@ alloc_disk_cluster:
     
 .scan:
     mov eax, [adc_cur]
+    add eax, [tafas_part_start]
     add eax, 7                      ; последний сектор - next-указатель
     mov [cluster_low], eax
     mov edi, cluster_buffer
@@ -1323,7 +1359,7 @@ alloc_disk_cluster:
     cmp dword [cluster_buffer + 508], 0   ; 4092 - 3584
     je .free
     
-    inc dword [adc_cur]
+    add dword [adc_cur], 8
     cmp dword [adc_cur], 0xFFFF
     jbe .scan
     
@@ -1334,6 +1370,7 @@ alloc_disk_cluster:
     mov dword [cluster_buffer + 508], CLUSTER_END
     mov esi, cluster_buffer
     mov eax, [adc_cur]
+    add eax, [tafas_part_start]
     add eax, 7
     mov [cluster_low], eax
     mov dword [cluster_high], 0
@@ -1361,107 +1398,145 @@ make_83_key:
     pop eax
     ret
 
-
-; вход:  esi = путь ("file.txt" или "/file.txt")
-; выход: eax = memtable_node* или 0
+; esi = путь -> eax = memtable_node* или 0
 tafas_lookup:
-    push ebx
-    push ecx
-    push edx
-    push edi
+	push ebx
+	push ecx
+	push edx
+	push edi
+	
+	mov ebx, [tafas_cur_dir]        ; относительный путь — от текущего каталога
+	cmp byte [esi], '/'
+	jne .component
+	mov ebx, 1                      ; абсолютный — от корня
 
-    ; путь -> 8.3 в buffer_name_deamon
-.skip:
-    cmp byte [esi], '/'
-    jne .start
-    inc esi
-    jmp .skip
-    
-.start:
-    mov edi, buffer_name_deamon
-    mov ecx, 11
-    mov al, ' '
-    cld
-    rep stosb
+.sl:
+	inc esi
+	cmp byte [esi], '/'
+	je .sl
+	
+.component:
+	cmp byte [esi], 0
+	je .by_id
+	cmp byte [esi], '.'
+	jne .parse
+	cmp byte [esi+1], '.'
+	je .dotdot
+	
+	inc esi                         ; "."
+	jmp .after_comp
 
-    mov edi, buffer_name_deamon
-    mov ecx, 8
-    
-.copy_name:
-    mov al, [esi]
-    test al, al
-    jz .search
-    cmp al, '.'
-    je .ext
-    cmp al, '/'
-    je .search
-    test ecx, ecx
-    jz .skip_name
-    stosb
-    dec ecx
-    
-.skip_name:
-    inc esi
-    jmp .copy_name
-    
-.ext:
-    inc esi
-    mov edi, buffer_name_deamon + 8
-    mov ecx, 3
-    
-.copy_ext:
-    mov al, [esi]
-    test al, al
-    jz .search
-    cmp al, '/'
-    je .search
-    test ecx, ecx
-    jz .skip_ext
-    stosb
-    dec ecx
-    
-.skip_ext:
-    inc esi
-    jmp .copy_ext
+.dotdot:
+	cmp byte [esi+2], 0
+	je .dd
+	
+	cmp byte [esi+2], '/'
+	jne .parse                      ; ".имя" — обычное имя
 
-; линейный скан LSM 
-.search:
-    mov esi, heap_start_lsm
-    mov edi, [heap_pos_lsm]
-    
-.scan:
-    cmp esi, edi
-    jae .not_found
-    cmp dword [esi + memtable_node.id], 0
-    je .next
-    mov eax, [esi + memtable_node.name]
-    cmp eax, [buffer_name_deamon]
-    jne .next
-    mov eax, [esi + memtable_node.name + 4]
-    cmp eax, [buffer_name_deamon + 4]
-    jne .next
-    mov eax, [esi + memtable_node.ext]
-    and eax, 0x00FFFFFF
-    mov edx, [buffer_name_deamon + 8]
-    and edx, 0x00FFFFFF
-    cmp eax, edx
-    jne .next
-    mov eax, esi
+.dd:
+	add esi, 2
+	cmp ebx, 1
+	je .after_comp
+	mov eax, ebx
+	call tafas_find_by_id
+	
+	test eax, eax
+	jz .fail
+	mov ebx, [eax + memtable_node.parent_id]
+
+.after_comp:
+	cmp byte [esi], 0
+	je .by_id
+	inc esi
+	jmp .component
+
+.by_id:
+    cmp ebx, 1
+    je .root_ret
+    mov eax, ebx
+    call tafas_find_by_id
     jmp .done
     
-.next:
-    add esi, NODE_HDR
-    jmp .scan
-    
-.not_found:
+.root_ret:
+    mov eax, root_node
+    jmp .done
+
+.parse:
+	mov edi, buffer_name_deamon
+	mov ecx, 11
+	mov al, ' '
+	cld
+	rep stosb
+	
+	mov edi, buffer_name_deamon
+	mov ecx, 8
+
+.name:
+	mov al, [esi]
+	test al, al
+	jz .find
+	cmp al, '/'
+	je .find
+	cmp al, '.'
+	je .ext
+	
+	test ecx, ecx
+	jz .name_skip
+	stosb
+	dec ecx
+
+.name_skip:
+	inc esi
+	jmp .name
+	
+.ext:
+	inc esi
+	mov edi, buffer_name_deamon + 8
+	mov ecx, 3
+
+.extl:
+	mov al, [esi]
+	test al, al
+	jz .find
+	cmp al, '/'
+	je .find
+	
+	test ecx, ecx
+	jz .ext_skip
+	stosb
+	
+	dec ecx
+	.ext_skip:
+	inc esi
+	jmp .extl
+
+.find:
+	mov eax, ebx
+	call tafas_find_in
+	test eax, eax
+	jz .fail
+	
+	cmp byte [esi], 0
+	je .done ; последний компонент найден
+	test byte [eax + memtable_node.flags], 0x10
+	jz .fail ; промежуточный обязан быть каталогом
+	mov ebx, [eax + memtable_node.id]
+	inc esi
+	cmp byte [esi], 0
+	je .fail
+	jmp .component
+
+.fail:
     xor eax, eax
-    
+    mov dword [var_type_out], 40
+    call output
+
 .done:
-    pop edi
-    pop edx
-    pop ecx
-    pop ebx
-    ret
+	pop edi
+	pop edx
+	pop ecx
+	pop ebx
+	ret
 
 ; вход:  eax = memtable_node*, ecx = buf, edx = count, esi = offset
 ; выход: eax = прочитано байт
@@ -1698,8 +1773,512 @@ tafas_load:
     
 .id_done:
     inc edx
+    cmp edx, 2 ; 1 зарезервирован под корень
+    jae .id_ok
+    mov edx, 2
+    
+.id_ok:
     mov [current_id], edx
-
     popad
     ret
     
+; eax = id каталога
+tafas_read_dir:
+	push ebx
+	push ecx
+	push edx
+	push esi
+	push ebp
+
+	mov ebp, eax            ; ebp = id каталога
+	mov ebx, heap_start_lsm ; ebx = текущий узел LSM
+	xor esi, esi            ; esi = сколько записей
+
+.scan:
+	cmp ebx, [heap_pos_lsm]
+	jae .done
+
+	cmp dword [ebx + memtable_node.id], 0
+	je .next
+	cmp dword [ebx + memtable_node.parent_id], ebp
+	jne .next
+
+	mov al, [ebx + memtable_node.name]
+	cmp al, 0x20
+	jb .next
+	cmp al, 0x7E
+	ja .next
+
+    lea edx, [tafas_pfx_file]
+    test byte [ebx + memtable_node.flags], 0x10
+    jz .pfx
+    lea edx, [tafas_pfx_dir]
+    
+.pfx:
+    mov al, [edx]
+    test al, al
+    jz .pfx_done
+    inc edx
+    movzx eax, al
+    call print_char
+    jmp .pfx
+    
+.pfx_done:
+    lea edx, [ebx + memtable_node.name]
+    mov ecx, 8
+    
+.nm:
+    mov al, [edx]
+    inc edx
+    cmp al, ' '
+    je .nm_skip
+    movzx eax, al
+    call print_char
+    
+.nm_skip:
+    dec ecx
+    jnz .nm
+
+    lea edx, [ebx + memtable_node.ext]
+    cmp byte [edx], ' '
+    jne .has_ext
+    cmp byte [edx+1], ' '
+    jne .has_ext
+    cmp byte [edx+2], ' '
+    jne .has_ext
+    jmp .no_ext
+    
+.has_ext:
+    mov eax, '.'
+    call print_char
+    mov ecx, 3
+    
+.ex:
+    mov al, [edx]
+    inc edx
+    cmp al, ' '
+    je .ex_skip
+    movzx eax, al
+    call print_char
+    
+.ex_skip:
+    dec ecx
+    jnz .ex
+    
+.no_ext:
+    mov eax, 10
+    call print_char
+    inc esi
+    
+.next:
+	add ebx, NODE_HDR
+	jmp .scan
+
+.done:
+	test esi, esi
+	jnz .out
+	mov dword [var_type_out], 49
+	call output
+
+.out:
+	pop ebp
+	pop esi
+	pop edx
+	pop ecx
+	pop ebx
+	ret
+	
+; esi = имя или путь, dl = флаги (0x10 = каталог) -> eax = узел или 0
+tafas_new:
+	push ebx
+	push ecx
+	push edx
+	push edi
+
+	mov [tn_flags], edx
+	mov ebx, [tafas_cur_dir] ; ebx = id родителя, по умолчанию текущий каталог
+	mov edi, esi
+	xor ecx, ecx ; ecx = адрес последнего '/' (0 = нет)
+
+.scan: ; последний '/', отделяение пути от имени
+	mov al, [edi]
+	test al, al
+	jz .scanned
+
+	cmp al, '/'
+	jne .nx
+	mov ecx, edi
+
+.nx:
+	inc edi
+	jmp .scan
+
+.scanned:
+	test ecx, ecx
+	jz .parse
+
+	mov edi, tafas_path_tmp ; префикс в буфер
+	mov edx, esi
+
+.cp:
+	cmp edx, ecx
+	jae .cpd
+	mov al, [edx]
+	mov [edi], al
+	inc edx
+	inc edi
+	jmp .cp
+
+.cpd:
+	cmp edi, tafas_path_tmp ; префикс пуст
+	jne .term
+	mov byte [edi], '/' ; lookup должен увидеть абсолютный путь
+	inc edi
+
+.term:
+	mov byte [edi], 0
+	mov esi, tafas_path_tmp
+	call tafas_lookup ; eax = узел родителя
+
+	test eax, eax
+	jz .fail ; родитель не найден
+	test byte [eax + memtable_node.flags], 0x10
+	jz .fail ; родитель не каталог
+
+	mov ebx, [eax + memtable_node.id]
+	mov esi, ecx ; esi = имя после последнего '/'
+	inc esi
+
+.parse:
+	cmp byte [esi], 0
+	je .fail ; пустое имя
+
+	mov edi, buffer_name_deamon ; 11 байт 8.3, забить пробелами
+	mov ecx, 11
+	mov al, ' '
+	cld
+	rep stosb
+
+	mov edi, buffer_name_deamon
+	mov ecx, 8
+
+.nm:
+	mov al, [esi]
+	test al, al
+	jz .chk
+	cmp al, '.'
+	je .ex ; расширение
+
+	cmp al, '/'
+	je .fail ; в имени '/' недопустим
+	test ecx, ecx
+	jz .nms ; длиннее 8
+	stosb
+	dec ecx
+
+.nms:
+	inc esi
+	jmp .nm
+
+.ex:
+	inc esi
+	mov edi, buffer_name_deamon + 8
+	mov ecx, 3
+
+.exl:
+	mov al, [esi]
+	test al, al
+	jz .chk
+	cmp al, '/'
+	je .fail
+	test ecx, ecx
+	jz .exs
+	stosb
+	dec ecx
+
+.exs:
+	inc esi
+	jmp .exl
+
+.chk:
+	mov eax, ebx ; то же имя в том же родителе
+	call tafas_find_in
+	test eax, eax
+	jnz .exists
+
+	mov [id_parent], ebx ; new_record берёт родителя отсюда
+	xor ebx, ebx ; 0 = аллоцировать новый узел
+	call new_record ; -> eax = узел
+
+	test eax, eax
+	jz .fail
+	mov dl, [tn_flags]
+	mov [eax + memtable_node.flags], dl
+    call tafas_sync
+    jmp  .out
+
+.exists:
+	mov dword [var_type_out], 9 ; уже существует
+	call output
+	xor eax, eax
+	jmp .out
+
+.fail:
+	xor eax, eax
+
+.out:
+	pop edi
+	pop edx
+	pop ecx
+	pop ebx
+	ret
+	
+; eax = id родителя -> eax = узел с именем из buffer_name_deamon
+tafas_find_in:
+	push ebx
+	push ecx
+	push edx
+	push esi
+	mov ebx, eax
+	mov esi, heap_start_lsm
+
+.scan:
+	cmp esi, [heap_pos_lsm]
+	jae .nf
+	cmp dword [esi + memtable_node.id], 0
+	je .next
+	cmp dword [esi + memtable_node.parent_id], ebx
+	jne .next
+	
+	mov eax, [esi + memtable_node.name]
+	cmp eax, [buffer_name_deamon]
+	jne .next
+	mov eax, [esi + memtable_node.name + 4]
+	cmp eax, [buffer_name_deamon + 4]
+	jne .next
+	mov eax, [esi + memtable_node.ext]
+	and eax, 0x00FFFFFF
+	mov edx, [buffer_name_deamon + 8]
+	and edx, 0x00FFFFFF
+	cmp eax, edx
+	jne .next
+	
+	mov eax, esi
+	jmp .out
+
+.next:
+	add esi, NODE_HDR
+	jmp .scan
+
+.nf:
+	xor eax, eax
+
+.out:
+	pop esi
+	pop edx
+	pop ecx
+	pop ebx
+	ret
+
+; eax = id -> eax = узел
+tafas_find_by_id:
+	push esi
+	mov edx, eax
+	mov esi, heap_start_lsm
+
+.l:
+	cmp esi, [heap_pos_lsm]
+	jae .nf
+	cmp dword [esi + memtable_node.id], 0
+	je .n
+	cmp dword [esi + memtable_node.id], edx
+	je .f
+
+.n:
+	add esi, NODE_HDR
+	jmp .l
+
+.f:
+	mov eax, esi
+	pop esi
+	ret
+
+.nf:
+	xor eax, eax
+	pop esi
+	ret
+
+; eax = узел-каталог (0 = корень)
+tafas_chdir:
+	test eax, eax
+	jz .root
+	
+	mov eax, [eax + memtable_node.id]
+	jmp .set
+	
+.root:
+	mov eax, 1
+	
+.set:
+	mov [tafas_cur_dir], eax
+	mov [id_parent], eax
+	ret
+
+tafas_sync:
+    pushad
+    mov eax, [tafas_part_start]
+    test eax, eax
+    jz .out
+
+    mov eax, [heap_pos_lsm]    ; сколько узлов в куче
+    sub eax, heap_start_lsm
+    shr eax, 5
+    mov ebp, eax
+
+    mov esi, heap_start_lsm
+    mov ebx, [tafas_part_start]
+    inc ebx                    ; LSM с part+1
+    mov ecx, eax
+    shl ecx, 5
+    add ecx, 511
+    shr ecx, 9                 ; секторов
+
+.wr:
+    test ecx, ecx
+    jz .sb
+    
+    push ecx
+    push esi
+    push ebx
+    
+    mov [cluster_low], ebx
+    mov dword [cluster_high], 0
+    call write_sector_lba48
+    
+    pop ebx
+    pop esi
+    pop ecx
+    
+    jc .out
+    add esi, 512
+    inc ebx
+    dec ecx
+    jmp .wr
+    
+.sb:
+    mov eax, [tafas_part_start] ; обновить node_count
+    mov [cluster_low], eax
+    mov dword [cluster_high], 0
+    mov edi, node_buf
+    call read_sector_lba48
+    jc .out
+
+    mov [node_buf + 8], ebp
+
+    mov eax, [tafas_part_start]
+    mov [cluster_low], eax
+    mov dword [cluster_high], 0
+    mov esi, node_buf
+    call write_sector_lba48
+
+.out:
+    popad
+    ret
+
+; esi = oper_directory_1 (старый путь), edi = oper_directory_2 (новое имя)
+tafas_rename:
+	pushad
+	; старый узел
+	mov esi, oper_directory_1
+	call tafas_lookup
+	test eax, eax
+	jz .ren_fail
+
+	mov ebx, eax ; ebx = указатель на старый memtable_node
+
+	; новое имя в buffer_name_deamon
+	mov edi, buffer_name_deamon
+	mov ecx, 11
+	mov al, ' '
+	cld
+	rep stosb
+
+	mov esi, oper_directory_2
+	mov edi, buffer_name_deamon
+	mov ecx, 8
+
+.rn_nm:
+	mov al, [esi]
+	test al, al
+	jz .rn_chk
+	cmp al, '.'
+	je .rn_ex
+	test ecx, ecx
+	jz .rn_nms
+	stosb
+	dec ecx
+
+.rn_nms:
+	inc esi
+	jmp .rn_nm
+
+.rn_ex:
+	inc esi
+	mov edi, buffer_name_deamon + 8
+	mov ecx, 3
+
+.rn_exl:
+	mov al, [esi]
+	test al, al
+	jz .rn_chk
+	test ecx, ecx
+	jz .rn_exs
+	stosb
+	dec ecx
+
+.rn_exs:
+	inc esi
+	jmp .rn_exl
+
+.rn_chk:
+	; не занято ли новое имя в этом же каталоге
+	mov eax, [ebx + memtable_node.parent_id]
+	call tafas_find_in
+	test eax, eax
+	jnz .ren_exists
+
+	; обновление имени и расширение в самом узле
+	mov eax, [buffer_name_deamon]
+	mov [ebx + memtable_node.name], eax
+	mov eax, [buffer_name_deamon + 4]
+	mov [ebx + memtable_node.name + 4], eax
+	mov eax, [buffer_name_deamon + 8]
+	and eax, 0x00FFFFFF
+	mov [ebx + memtable_node.ext], eax
+
+	; добавить новую запись в B+ дерево
+	call make_83_key
+	mov eax, ebx
+	call bpt_insert
+
+	; синхронизация с диском
+	call tafas_sync
+
+	popad
+	mov eax, 1
+	ret
+
+.ren_exists:
+	popad
+	mov dword [var_type_out], 9 ; Файл уже существует
+	call output
+	xor eax, eax
+	ret
+
+.ren_fail:
+	popad
+	mov dword [var_type_out], 4 ; Не найдено
+	call output
+	xor eax, eax
+	ret
+

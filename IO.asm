@@ -692,6 +692,16 @@ print_char:
     je .newline
     cmp eax, 1
     je .backspace
+	cmp eax, 32
+	jb .bad_char
+	cmp eax, 0x7F
+	jae .bad_char
+	jmp .put_char
+	
+.bad_char:
+	mov eax, '?'
+	
+.put_char:
     ; Обычный символ
     stosb
     mov eax, [color]
@@ -763,7 +773,7 @@ print_char:
     ret
     
 read_sector_lba48:
-	pusha
+	pushad
 	push es
 	mov ax, 0x10
     mov es, ax
@@ -837,14 +847,14 @@ read_sector_lba48:
 
 .read_done:
 	pop es
-    popa
+    popad
     ret
 
 .error_no_disk:
     mov dword [var_type_out], 101
     call output
 	pop es
-    popa
+    popad
     ret
 
     
@@ -977,7 +987,6 @@ write_sector_lba48:
     pop ecx
     pop ebx
     pop eax
-    add sp, 2
     stc
     ret
     

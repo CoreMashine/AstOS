@@ -38,7 +38,15 @@ extern write_cluster
 
 extern fat_init
 extern fat_flush
+
 extern tafas_init
+extern tafas_read_dir
+extern tafas_chdir
+extern tafas_new
+extern tafas_cur_dir
+extern tafas_sync
+extern tafas_rename
+extern delete_lsm
 
 extern cluster_high
 extern cluster_low
@@ -90,6 +98,7 @@ global close_file_fd
 
 global now_directory
 global fs_superblock
+global fs_type
 
 global scancode_to_ascii
 
@@ -252,7 +261,7 @@ section .data
 	
 	pm_saved_regs times 7 dd 0
 	pm_pic_mask db 0, 0
-
+    
 	; GDT для RM↔PM перехода
 	rm_gdt:
 		dq 0                                    ; null
@@ -280,6 +289,8 @@ section .bss
 	
 	hw_cluster resd 1
 	hw_size resd 1
+	
+	go_path_buf resb 256
 
 section .text
 	global _start
@@ -352,7 +363,7 @@ kernel_init:
     jmp kernel
     
 check_file_system:
-    pusha
+    pushad
     push ds
     push es
 
@@ -403,7 +414,7 @@ check_file_system:
     call output
     pop es
     pop ds
-    popa
+    popad
     
     mov ecx, 1000000
 .loop_err_poff:
@@ -415,7 +426,7 @@ check_file_system:
 .cfs_done:
     pop es
     pop ds
-    popa
+    popad
     ret
     
 kernel:
@@ -611,18 +622,21 @@ kernel:
     jmp .unknown_command
     
 .deamon_compose:
+	push edi
+	
     mov esi, buffer_input
     mov edi, deamon_on_tafas_str
-    mov ecx, 15
+    mov ecx, 16
     repe cmpsb
     je .deamon_tafas_on
 
     mov esi, buffer_input
     mov edi, deamon_off_tafas_str
-    mov ecx, 16
+    mov ecx, 17
     repe cmpsb
     je .deamon_tafas_off
 
+	pop edi
     jmp .unknown_command
     
 .open_compose:
@@ -880,10 +894,15 @@ kernel:
 .open:
     mov edx, 1
     call .take_inp
-    call give_cluster
+    call .resolve1
     test eax, eax
-    jnz .open_edit
-    mov dword [var_type_out], 4   ; файл не найден
+    jz .open_nf
+    call edit_file
+    call clear
+    ret
+    
+.open_nf:
+    mov dword [var_type_out], 4
     call output
     ret
 
@@ -915,11 +934,22 @@ kernel:
 	ret
 	
 .path:
+	mov dword [var_type_out], 50
+	call output
 	mov esi, now_directory
-	mov edi, oper_directory_1
-	mov ecx, 64
-	rep movsd
-    ret
+
+.p_str:
+	lodsb
+	test al, al
+	jz .p_end
+	movzx eax, al
+	call print_char
+	jmp .p_str
+	
+.p_end:
+	mov eax, 10
+	call print_char
+	ret
     
 .copy:
 	mov edx, 2
@@ -931,7 +961,7 @@ kernel:
 .execute:
 	mov edx, 1
 	call .take_inp
-	call give_cluster
+	call .resolve1
 	call x_file_run
 	ret
 	
@@ -939,11 +969,23 @@ kernel:
     mov edx, 1
     mov dword [size], 0
     call .take_inp
-    
     cmp byte [oper_directory_1], 0
     je .clear_and_ret
-    
+    cmp byte [fs_type], 1
+    je .new_tafas
     call create_file
+    ret
+    
+.new_tafas:
+    mov esi, oper_directory_1
+    xor edx, edx            ; flags = 0 (файл)
+    call tafas_new
+    test eax, eax
+    jz .new_ret
+    mov dword [var_type_out], 17
+    call output
+    
+.new_ret:
     ret
 
 .newdir:
@@ -952,8 +994,19 @@ kernel:
     call .take_inp
     cmp byte [oper_directory_1], 0
     je .clear_and_ret
-
+    cmp byte [fs_type], 1
+    je .newdir_tafas
     call create_dir
+    ret
+    
+.newdir_tafas:
+    mov esi, oper_directory_1
+    mov edx, 0x10           ; flags = каталог
+    call tafas_new
+    test eax, eax
+    jz .new_ret
+    mov dword [var_type_out], 18
+    call output
     ret
 
 .already_exists:
@@ -963,79 +1016,136 @@ kernel:
     ret
     
 .delete:
-	mov edx, 1
-	mov ebx, esp
-	call .take_inp
-	call give_cluster
-	mov ebx, eax
-	call delete
-	ret
-
-.go:
-    mov esi, oper_directory_1        ; путь из аргумента
-    call find_mount_for_path
-    cmp eax, 0xFFFFFFFF
-    je .go_no_mount                  ; путь не принадлежит ни одному диску
-    
-    cmp eax, [active_mount]
-    je .go_same_disk                 ; уже на нём
-    
-    mov [active_mount], eax          ; переключить активный mount
-
-.go_same_disk:
-    add esi, edx                     ; отрезать префикс mp
-    cmp byte [esi], 0                ; если путь пустой (go /)
-    je .go_root
-    
-    mov eax, esi
-    call dir_to_adress
-    test eax, eax
-    jz .go_no_mount
+    mov edx, 1
+    call .take_inp
     
     cmp byte [fs_type], 1
-    je .go_check_tafas
+    je .delete_tafas
+
+    call give_cluster
+    test eax, eax
+    jz .del_nf
+    mov ebx, eax
+    call delete
+    ret
+
+.delete_tafas:
+    mov esi, oper_directory_1
+    call tafas_lookup
+    test eax, eax
+    jz .del_nf
+    call delete_lsm
+    call tafas_sync
+    mov dword [var_type_out], 19
+    call output
+    ret
+
+.del_nf:
+    mov dword [var_type_out], 4
+    call output
+    ret
+
+.go:
+    mov edx, 1
+    call .take_inp
+
+	push edi
+	
+    ; нормализованный абсолютный путь -> go_path_buf
+    mov esi, oper_directory_1
+    mov edi, go_path_buf
+    call normalize_path
     
-    ; FAT32: DIR_ENTRY.attr (offset 11), бит 4 = подкаталог
+    pop edi
+
+    mov esi, go_path_buf
+    call find_mount_for_path
+    cmp eax, 0xFFFFFFFF
+    je .go_no_mount
+    
+    cmp eax, [active_mount]
+    je .go_same_disk
+    mov [active_mount], eax
+    call .get_active_mount
+    
+    mov cl, [eax + mount_entry.fs_type]
+    mov [fs_type], cl
+    
+.go_same_disk:
+    add esi, edx
+    cmp byte [esi], 0
+    je .go_root
+    
+    cmp byte [fs_type], 1
+    je .go_tafas
+    mov eax, esi
+    call dir_to_adress
+    
+    test eax, eax
+    jz .go_no_mount
     test byte [eax + DIR_ENTRY.attr], 0x10
     jz .go_not_dir
     jmp .go_set_dir
     
-.go_check_tafas:
-    ; TAFAS: memtable_node.flags (offset 24), бит 4 = подкаталог
+.go_tafas:
+    call tafas_lookup
+    test eax, eax
+    jz .go_no_mount
+    
     test byte [eax + 24], 0x10
     jz .go_not_dir
+    call tafas_chdir
     
 .go_set_dir:
-    ; сохранить полный путь в now_directory
-    mov esi, oper_directory_1
+    push edi
+    
+    mov esi, go_path_buf
     mov edi, now_directory
     mov ecx, 64
+    cld
     rep movsd
+    
+    pop edi
     ret
-
+    
 .go_root:
     mov dword [now_directory], '/'
     mov byte [now_directory+1], 0
+    cmp byte [fs_type], 1
+    jne .go_root_ret
+    
+    xor eax, eax
+    call tafas_chdir
+    
+.go_root_ret:
     ret
-
+    
 .go_not_dir:
-    mov dword [var_type_out], 8      ; "не папка"
+    mov dword [var_type_out], 8
     call output
     jmp .clear_and_ret
-
+    
 .go_no_mount:
-    mov dword [var_type_out], 83     ; "Specified directory does not exist"
+    mov dword [var_type_out], 83
     call output
     jmp .clear_and_ret
     
 .info:
+	push edi
 	mov esi, now_directory
 	mov edi, oper_directory_1
-	mov ecx, 256
-	shr ecx, 2
+	mov ecx, 64
 	rep movsd
+	pop edi
 	
+    cmp byte [fs_type], 1       ; добавлено
+    je .info_tafas              ; добавлено
     call read_dir
+    ret
+    
+.info_tafas:                    ; добавлено (4 строки)
+    mov eax, [tafas_cur_dir]
+    call tafas_read_dir
     ret
     
 .help:
@@ -1045,17 +1155,29 @@ kernel:
 	
 .deamon_tafas_on:
 	or byte [flags], 0x08
+	pop edi
 	ret
 	
 .deamon_tafas_off:
 	and byte [flags], ~0x08
+	pop edi
 	ret
 	
 ; oper_directory_1 = старое имя, oper_directory_2 = новое
 .rename:
 	mov edx, 2
 	call .take_inp
+	cmp byte [fs_type], 1
+	je .rename_tafas
 	call rename
+	ret
+
+.rename_tafas:
+	push edi
+	mov esi, oper_directory_1
+	mov edi, oper_directory_2
+	call tafas_rename
+	pop edi
 	ret
     
 .move:
@@ -1271,6 +1393,7 @@ kernel:
     jz .hw_done
     mov edx, [hw_size]
     mov [eax + DIR_ENTRY.file_size], edx
+    jmp .hw_done
 
 .hw_tafas:
     push ebp
@@ -1279,7 +1402,7 @@ kernel:
     push edi
 
     mov eax, oper_directory_1
-    call dir_to_adress
+    call tafas_lookup
     test eax, eax
     jz .hw_not_found
 
@@ -1350,7 +1473,7 @@ kernel:
 
     ; Обновить размер в memtable_node (offset 16)
     mov eax, oper_directory_1
-    call dir_to_adress
+    call tafas_lookup
     test eax, eax
     jz .hw_done
     mov edx, [hw_size]
@@ -1433,6 +1556,19 @@ kernel:
     mov dword [var_type_out], 75
     call output
     jmp .clear_and_ret
+
+.resolve1:                      ; oper_directory_1 -> eax = запись/узел
+	cmp byte [fs_type], 1
+	je .r1_tafas
+	
+	mov eax, oper_directory_1
+	call dir_to_adress
+	ret
+	
+.r1_tafas:
+	mov esi, oper_directory_1
+	call tafas_lookup
+	ret
 
 ; callback для получения размера диска (INT 13h AH=48h)
 bits 16
@@ -1742,6 +1878,7 @@ aml_number:
     ret
 
 poweroff:
+    call tafas_sync
     call deamon
     
     cli                         ; запретить прерывания
@@ -1967,15 +2104,23 @@ find_mount_for_path:
     jmp .next
     
 .cmp_fail:
-    ; Специальная обработка для корня
     cmp byte [ebx + mount_entry.mp_len], 1
     jne .real_fail
     cmp byte [ebx + mount_entry.mp], '/'
     jne .real_fail
-    
+
+    ; Если путь не начинается со слеша — совпадение с корнем
     mov al, [esi]
     cmp al, '/'
     je .root_match
+    jmp .root_match_zero      ; новый путь: edx = 0
+
+.root_match_zero:
+    pop esi
+    pop ecx
+    mov ebp, ecx
+    xor edx, edx
+    jmp .next
     
 .real_fail:
     pop esi
@@ -2688,5 +2833,110 @@ read_file_fd:
     pop edi
     pop esi
     pop ebx
+    ret
+
+; esi = входной путь, edi = выходной буфер (>=256)
+; результат: абсолютный путь без ".", "..", лишних '/'
+normalize_path:
+    pushad
+    cld
+    mov ebp, edi            ; ebp = начало выхода
+    cmp byte [esi], '/'
+    je .root
+    push esi
+    mov esi, now_directory
+    
+.base:
+    lodsb
+    test al, al
+    jz .base_done
+    stosb
+    jmp .base
+    
+.base_done:
+    pop esi
+    jmp .loop
+    
+.root:
+    mov byte [edi], '/'
+    inc edi
+    inc esi
+    
+.loop:
+    mov al, [esi]
+    test al, al
+    jz .done
+    cmp al, '/'
+    jne .comp
+    inc esi
+    jmp .loop
+    
+.comp:
+    cmp al, '.'
+    jne .name
+    cmp byte [esi+1], '.'
+    je .dd
+    inc esi
+    cmp byte [esi], '/'
+    jne .loop
+    inc esi
+    jmp .loop
+    
+.dd:
+    add esi, 2
+    cmp byte [esi], '/'
+    jne .up
+    inc esi
+    
+.up:
+    cmp edi, ebp
+    jbe .loop
+    cmp byte [edi-1], '/'
+    jne .upl
+    dec edi
+    
+.upl:
+    cmp edi, ebp
+    jbe .up_root
+    dec edi
+    cmp byte [edi], '/'
+    jne .upl
+    jmp .loop
+    
+.up_root:
+    mov edi, ebp
+    mov byte [edi], '/'
+    inc edi
+    jmp .loop
+    
+.name:
+    cmp edi, ebp
+    je .slash
+    cmp byte [edi-1], '/'
+    je .cpn
+    
+.slash:
+    mov byte [edi], '/'
+    inc edi
+    
+.cpn:
+    mov al, [esi]
+    test al, al
+    jz .done
+    cmp al, '/'
+    je .loop
+    stosb
+    inc esi
+    jmp .cpn
+    
+.done:
+    cmp edi, ebp
+    jne .term
+    mov byte [edi], '/'
+    inc edi
+    
+.term:
+    mov byte [edi], 0
+    popad
     ret
 
