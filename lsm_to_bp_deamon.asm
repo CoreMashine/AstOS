@@ -1,14 +1,16 @@
 extern new_record
 extern buffer_name_deamon
-extern take_adress_lsm
-extern delete_lsm
+extern bpt_find
+extern heap_start_lsm
+extern heap_pos_lsm
+
+extern tafas_sync
 
 global deamon
 global init_deamon
 global flags
 
 section .data
-    buffer_size equ 0x640000
     flags db 0x08  ; 0x01 - работает/не работает (сейчас)
                    ; 0x02 - надо начать/не надо
                    ; 0x04 - есть ли в lsm что надо перевести
@@ -18,63 +20,63 @@ section .data
                    ; 0x40 - нужен полный пересбор B+ tree
                    ; 0x80 - запрошена остановка
 
-section .bss
-    buffer_copy_cluster resb 0x640000      ; 6.25 МБ
-    
 section .text
-    
+
 init_deamon:
-    mov byte [flags], 0x08  ; Инициализация. включен пользователем, но не работает
+    mov byte [flags], 0x08 ; Инициализация. включен пользователем, но не работает
     ret
-    
+
 deamon:
-    ; проверки
+	; проверки
+    test byte [flags], 0x08
+    jz .ret
+    
+    test byte [flags], 0x04
+    jz .ret
+    
+    test byte [flags], 0x20
+    jnz .ret
+    
+    test byte [flags], 0x80
+    jnz .ret
+    
     or byte [flags], 0x01
 
-    test byte [flags], 0x08
-    jz .done
-
-    test byte [flags], 0x04
-    jz .done
-
-    test byte [flags], 0x20
-    jnz .done
-
-    test byte [flags], 0x80
-    jnz .done
-
+    mov esi, heap_start_lsm
+    
 .loop:
-    ; Повторная проверка паузы и остановки
+	; повторная проверка паузы и остановки
     test byte [flags], 0x80
     jnz .done
+    
     test byte [flags], 0x20
     jnz .done
-
-    call take_adress_lsm
     
     ; записей больше нет
-    test edi, edi
-    jz .done_all_good
+    cmp esi, [heap_pos_lsm]
+    jae .done_all_good
     
-    ; адрес в eax
-    mov eax, edi
+    mov eax, esi
     call lsm_to_bp_one
     
     ; к обработке следующей записи
+    add esi, 32                  ; NODE_HDR
     jmp .loop
 
-.done:
-    ; -флаг работает
-    xor byte [flags], 0x01
-    ret
-
-.done_all_good:
-    and byte [flags], 0xFB
-    xor byte [flags], 0x01
+.done:                           ; пауза/остановка
+	; -флаг работает
+    and byte [flags], ~0x01
+    
+.ret:
     ret
     
-lsm_to_bp_one: 
-    ; eax - указатель на структуру lsm
+.done_all_good:
+    and byte [flags], ~(0x01 | 0x04)
+    call tafas_sync
+    ret
+
+; eax = memtable_node*
+lsm_to_bp_one:
     push ebx
     push esi
     push edi
@@ -82,31 +84,34 @@ lsm_to_bp_one:
     test eax, eax
     jz .ret
     
-    cld
-    cmp dword [eax + 4], 0x00
+    cmp dword [eax + 0], 0       ; id=0 — удалён
     je .ret
     
-    ; имя (8 байт)
-    mov esi, [eax + 4] 
+    cmp byte [eax + 4], 0x20     ; мусорное имя
+    jb .ret
+    
+    mov ebx, eax
+    
+    cld
+    lea esi, [eax + 4]           ; имя 8 байт
     mov edi, buffer_name_deamon
     mov ecx, 2
     rep movsd
-
-    ; расширение (3 байта)
-    mov esi, [eax + 20] 
+    
+    lea esi, [ebx + 20]          ; расширение 3 байта
     lea edi, [buffer_name_deamon + 8]
     mov ecx, 3
     rep movsb
-
-    mov ebx, [eax + 25]
     
-    call delete_lsm
-    call new_record
-
+    mov eax, [ebx + 12]          ; parent_id
+    call bpt_find                ; уже в B+
+    test eax, eax
+    jnz .ret
+    
+    call new_record              ; ebx != 0 - вставит существующий узел
+    
 .ret:
     pop edi
     pop esi
     pop ebx
     ret
-    
-; ключ б+ дерева - имя из lsm

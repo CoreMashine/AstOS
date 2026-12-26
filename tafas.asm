@@ -65,6 +65,12 @@ extern init_deamon
 
 extern tafas_part_start
 
+extern flags
+
+global heap_start_lsm
+global heap_pos_lsm
+global bpt_find
+
 global BPT_M
 global buffer_name_deamon
 
@@ -156,6 +162,14 @@ section .text
 tafas_init:
     call tafas_load
     call init_deamon
+    
+    mov eax, [heap_pos_lsm]
+    cmp eax, heap_start_lsm
+    jbe .no_pending
+    
+    or byte [flags], 0x04        ; LSM с диска есть, B+ пуст
+    
+.no_pending:
     ret
 
 ; аллокатор для take_adress_lsm
@@ -530,6 +544,135 @@ merge_bp: ; ebx - левый, eax - правый, ecx - родитель
 	pop edx
 	pop edi
 	ret
+    
+; вход: eax = parent_id, buffer_name_deamon = 11 байт 8.3
+; выход: eax = node* или 0
+bpt_find:
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    push ebp
+    
+    mov ebp, eax
+    call make_83_key
+    mov [need_key], ecx
+    mov [need_key + 4], edx
+    mov esi, [bpt_root]
+    test esi, esi
+    
+    jz .nf
+    
+.descend:
+    cmp byte [esi + bpt_leaf_node.is_leaf], 1
+    je .leaf
+    
+    movzx edi, byte [esi + bpt_internal_node.n_keys]
+    xor ebx, ebx
+    
+.isep:
+    cmp ebx, edi
+    jae .iright
+    
+    mov eax, [esi + bpt_internal_node.keys + ebx*8 + 4]
+    cmp eax, [need_key + 4]
+    jb .inext
+    ja .igo
+    
+    mov eax, [esi + bpt_internal_node.keys + ebx*8]
+    cmp eax, [need_key]
+    jbe .igo       ; <= - влево
+    
+.inext:
+    inc ebx
+    jmp .isep
+    
+.igo:
+    mov esi, [esi + bpt_internal_node.children + ebx*4]
+    test esi, esi
+    jz .nf
+    
+    jmp .descend
+    
+.iright:
+    mov esi, [esi + bpt_internal_node.children + edi*4]
+    test esi, esi
+    jz .nf
+    
+    jmp .descend
+    
+.leaf:
+    movzx edi, byte [esi + bpt_leaf_node.n_keys]
+    xor ebx, ebx
+    
+.lkey:
+    cmp ebx, edi
+    jae .lnext_leaf
+    mov eax, [esi + bpt_leaf_node.keys + ebx*8 + 4]
+    cmp eax, [need_key + 4]
+    jne .lskip
+    
+    mov eax, [esi + bpt_leaf_node.keys + ebx*8]
+    cmp eax, [need_key]
+    jne .lskip
+    
+    mov eax, [esi + bpt_leaf_node.values + ebx*4]
+    test eax, eax
+    jz .lskip
+    
+    cmp dword [eax + memtable_node.id], 0
+    je .lskip
+    
+    cmp [eax + memtable_node.parent_id], ebp
+    jne .lskip
+    
+    mov edx, [eax + memtable_node.name]
+    cmp edx, [buffer_name_deamon]
+    jne .lskip
+    
+    mov edx, [eax + memtable_node.name + 4]
+    cmp edx, [buffer_name_deamon + 4]
+    jne .lskip
+    
+    mov edx, [eax + memtable_node.ext]
+    and edx, 0x00FFFFFF
+    
+    mov ecx, [buffer_name_deamon + 8]
+    and ecx, 0x00FFFFFF
+    cmp edx, ecx
+    je .done
+    
+.lskip:
+    inc ebx
+    jmp .lkey
+    
+.lnext_leaf:
+    mov esi, [esi + bpt_leaf_node.next]   ; RAM-указатель
+    test esi, esi
+    jz .nf
+    
+    mov eax, [esi + bpt_leaf_node.keys + 4]
+    cmp eax, [need_key + 4]
+    ja .nf
+    jb .leaf
+    
+    mov eax, [esi + bpt_leaf_node.keys]
+    cmp eax, [need_key]
+    ja .nf
+    jmp .leaf
+    
+.nf:
+    xor eax, eax
+    
+.done:
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
     
 ; вход: ebx = лист, need_key = ключ
 ; выход: eax = LBA кластера, cluster_buffer = первый сектор
@@ -1511,17 +1654,27 @@ tafas_lookup:
 	jmp .extl
 
 .find:
-	mov eax, ebx
-	call tafas_find_in
-	test eax, eax
-	jz .fail
+    mov eax, ebx
+    call bpt_find ; B+
+    test eax, eax
+    jnz .found
+    
+    mov eax, ebx
+    call tafas_find_in ; LSM
+    
+.found:
+    test eax, eax
+    jz .fail
 	
 	cmp byte [esi], 0
 	je .done ; последний компонент найден
+	
 	test byte [eax + memtable_node.flags], 0x10
 	jz .fail ; промежуточный обязан быть каталогом
+	
 	mov ebx, [eax + memtable_node.id]
 	inc esi
+	
 	cmp byte [esi], 0
 	je .fail
 	jmp .component
@@ -2014,7 +2167,7 @@ tafas_new:
 	jz .fail
 	mov dl, [tn_flags]
 	mov [eax + memtable_node.flags], dl
-    call tafas_sync
+	
     jmp  .out
 
 .exists:
@@ -2260,9 +2413,6 @@ tafas_rename:
 	call make_83_key
 	mov eax, ebx
 	call bpt_insert
-
-	; синхронизация с диском
-	call tafas_sync
 
 	popad
 	mov eax, 1

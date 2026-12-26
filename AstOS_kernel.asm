@@ -96,6 +96,8 @@ global open_file_fd
 global read_file_fd
 global close_file_fd
 
+global irq0_handler
+
 global now_directory
 global fs_superblock
 global fs_type
@@ -178,10 +180,15 @@ FD_MAX equ 32
 
 RM16_CODE_SEL equ 0x18
 
+DAEMON_PERIOD equ 180000   ; период демона (3 мин)
+
 section .data
 	var_type_out dd 0
 	keyboard_input db 0
 	len_buffer db 0
+	
+	tick_count dd 0            ; счётчик тиков PIT
+	last_deamon_tick dd 0      ; значение tick_count при последнем вызове демона
 		
 	scancode_to_ascii:
 		db 0,0,'1','2','3','4','5','6','7','8','9','0','-','=',0,0
@@ -310,6 +317,7 @@ kernel_init:
 	call check_usb
     call acpi_init
     call setup_idt
+    call pit_init
     sti
 
 	mov edi, VIDEO_MEM    
@@ -429,12 +437,38 @@ check_file_system:
     popad
     ret
     
+pit_init:
+	mov al, 0x36    ; 00 11 011 0
+	out 0x43, al
+	mov al, 0xA9  ; 1000 Гц
+	out 0x40, al
+	mov al, 0x04
+	out 0x40, al
+	ret
+	
 kernel:
-    cmp byte [keyboard_input], 0
-    
-    jne .kb_ready
-    hlt
-    jmp kernel
+	cmp byte [keyboard_input], 0
+	jne .kb_ready
+	jmp .timer
+
+.timer:
+	cli
+	mov eax, [tick_count]
+	mov ebx, [last_deamon_tick]
+	sti
+	sub eax, ebx
+	cmp eax, DAEMON_PERIOD
+	jb .no_deamon
+
+	cli
+	mov eax, [tick_count]
+	mov [last_deamon_tick], eax
+	sti
+	call .deamon_work
+	
+.no_deamon:
+	hlt
+	jmp kernel
     
 .kb_ready:
     call .input
@@ -1163,6 +1197,10 @@ kernel:
 	pop edi
 	ret
 	
+.deamon_work:
+	call deamon
+	ret
+	
 ; oper_directory_1 = старое имя, oper_directory_2 = новое
 .rename:
 	mov edx, 2
@@ -1618,10 +1656,6 @@ bits 32
 	add byte [rig], 0x10
 	call create_dir
 	mov byte [rig], 0
-	ret
-	
-.deamon_work:
-	call deamon
 	ret
 	
 clear:
@@ -2940,3 +2974,11 @@ normalize_path:
     popad
     ret
 
+irq0_handler:
+    pushad
+    cld
+    inc dword [tick_count]
+    mov al, 0x20
+    out 0x20, al            ; EOI мастер-PIC
+    popad
+    iret

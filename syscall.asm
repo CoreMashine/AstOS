@@ -17,6 +17,8 @@ extern read_file_fd
 extern open_file_fd
 extern close_file_fd
 
+extern irq0_handler
+
 section .data
 align 16
 
@@ -74,10 +76,10 @@ setup_idt:
     
 .fill:
     mov eax, edx
-    mov word  [edi + 0], ax
-    mov word  [edi + 2], 0x08
-    mov byte  [edi + 4], 0
-    mov byte  [edi + 5], 0x8E
+    mov word [edi + 0], ax
+    mov word [edi + 2], 0x08
+    mov byte [edi + 4], 0
+    mov byte [edi + 5], 0x8E
     shr eax, 16
     mov word  [edi + 6], ax
     add edi, 8
@@ -85,29 +87,37 @@ setup_idt:
 
     ; int 0x80 = syscall
     mov eax, syscall_entry
-    mov word  [idt + 0x80*8 + 0], ax
-    mov word  [idt + 0x80*8 + 2], 0x08
-    mov byte  [idt + 0x80*8 + 4], 0
-    mov byte  [idt + 0x80*8 + 5], 0x8E
+    mov word [idt + 0x80*8 + 0], ax
+    mov word [idt + 0x80*8 + 2], 0x08
+    mov byte [idt + 0x80*8 + 4], 0
+    mov byte [idt + 0x80*8 + 5], 0x8E
     shr eax, 16
     mov word  [idt + 0x80*8 + 6], ax
 
     ; клавиатура
     mov eax, input
-    mov word  [idt + 0x21*8 + 0], ax
-    mov word  [idt + 0x21*8 + 2], 0x08
-    mov byte  [idt + 0x21*8 + 4], 0
-    mov byte  [idt + 0x21*8 + 5], 0x8E
+    mov word [idt + 0x21*8 + 0], ax
+    mov word [idt + 0x21*8 + 2], 0x08
+    mov byte [idt + 0x21*8 + 4], 0
+    mov byte [idt + 0x21*8 + 5], 0x8E
     shr eax, 16
-    mov word  [idt + 0x21*8 + 6], ax
-
+    mov word [idt + 0x21*8 + 6], ax
+    
+    mov eax, irq0_handler
+    mov word [idt + 0x20*8 + 0], ax
+    mov word [idt + 0x20*8 + 2], 0x08
+    mov byte [idt + 0x20*8 + 4], 0
+    mov byte [idt + 0x20*8 + 5], 0x8E
+    shr eax, 16
+    mov word [idt + 0x20*8 + 6], ax
+    
     lidt [idt_descriptor]
 
     ;  только IRQ1
     mov al, 0xFF
     out 0x21, al
     out 0xA1, al
-    mov al, 0xFD            ; 1111 1101 → IRQ1 (клавиатура) размаскирован
+    mov al, 0xFC            ; 1111 1100 - IRQ1 и IRQ0 размаскирован
     out 0x21, al
 
     pop es
