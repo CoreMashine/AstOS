@@ -66,8 +66,16 @@ extern flags
 
 extern cursor_pos
 extern cursor_init
+extern cursor_hide
+extern cursor_show
 
 extern shift_flag
+
+extern pos_history
+extern redraw_flag
+extern len_buffer
+extern saved_char
+extern saved_attr
 
 global scancode_to_ascii_shift
 
@@ -104,7 +112,10 @@ global fs_type
 
 global scancode_to_ascii
 
+global buffer_history
+
 VIDEO_MEM equ 0xB8000
+ROW_SIZE equ 160             ; Байт в одной строке (80 символов * 2 байта)
 MOUNT_MAX equ 8 ; максимум подключаемых дисков
 
 RM_CODE_SEL equ 0x18
@@ -181,6 +192,8 @@ FD_MAX equ 32
 RM16_CODE_SEL equ 0x18
 
 DAEMON_PERIOD equ 180000   ; период демона (3 мин)
+
+LEN_HISTORY equ 128 ; колво команд в буфере
 
 section .data
 	var_type_out dd 0
@@ -298,6 +311,10 @@ section .bss
 	hw_size resd 1
 	
 	go_path_buf resb 256
+	
+	buffer_history resb 256 * (LEN_HISTORY + 1)
+	
+	input_start resd 1
 
 section .text
 	global _start
@@ -337,6 +354,7 @@ kernel_init:
     call output
 	mov dword [var_type_out], 12
     call output
+    mov [input_start], edi
     mov dword [var_type_out], 0
     
     call check_file_system
@@ -456,6 +474,7 @@ kernel:
 	mov eax, [tick_count]
 	mov ebx, [last_deamon_tick]
 	sti
+	
 	sub eax, ebx
 	cmp eax, DAEMON_PERIOD
 	jb .no_deamon
@@ -471,8 +490,50 @@ kernel:
 	jmp kernel
     
 .kb_ready:
-    call .input
-    jmp kernel
+	cmp byte [keyboard_input], 0xFF
+	je .redraw_input
+	call .input
+	jmp kernel
+
+.redraw_input:
+	mov byte [keyboard_input], 0
+	mov byte [redraw_flag], 0
+	call cursor_hide
+	
+	mov edi, [input_start]
+	mov ah, [color]
+	mov al, ' '
+	
+.er:
+	cmp edi, VIDEO_MEM + ROW_SIZE * 25
+	jae .er_end
+	mov [edi], ax
+	add edi, 2
+	jmp .er
+	
+.er_end:
+	mov edi, [input_start]
+	mov esi, buffer_input
+	
+.pr:
+	lodsb
+	test al, al
+	jz .pr_end
+	cmp al, 10
+	je .pr_end
+	movzx eax, al
+	call print_char
+	jmp .pr
+	
+.pr_end:
+	movzx eax, byte [len_buffer]
+	shl eax, 1                  ; eax = len*2
+	sub edi, eax
+	
+	mov [input_start], edi
+	add edi, eax
+	call cursor_show
+	jmp kernel
 
 ; получить указатель на текущую запись
 .get_active_mount:
@@ -556,6 +617,9 @@ kernel:
     movzx eax, byte [len_buffer]
     mov byte [buffer_input + eax], 0
     
+    call .save_input
+    mov byte [pos_history], 128
+    
     cmp eax, 0
     je .print_prompt_only
 
@@ -567,6 +631,7 @@ kernel:
 
     mov dword [var_type_out], 12  ; msg_prompt
     call output
+    mov [input_start], edi
     
     jmp .clear_and_ret
 
@@ -583,6 +648,21 @@ kernel:
 .done:
 	call output
 	jmp .clear_and_ret
+
+.save_input:
+	push edi
+	mov esi, buffer_history + 256
+	mov edi, buffer_history
+	mov ecx, (LEN_HISTORY - 1) * 256 / 4
+	rep movsd
+	
+	mov esi, buffer_input
+	mov edi, buffer_history + (LEN_HISTORY - 1) * 256
+	mov ecx, 256 / 4
+	rep movsd
+	
+	pop edi
+	ret
 	
 .command_proc:
 	cmp byte [buffer_input], 112 ; p
@@ -2980,3 +3060,4 @@ irq0_handler:
     out 0x20, al            ; EOI мастер-PIC
     popad
     iret
+
