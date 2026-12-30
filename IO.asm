@@ -17,15 +17,27 @@ global extended_input
 
 global cursor_pos
 global cursor_init
+global cursor_hide
+global cursor_show
+
+global redraw_flag
+global pos_history
+global saved_char
+global saved_attr
 
 extern keyboard_input ;нажатая клавиша
 extern var_type_out
+
+extern buffer_history
+extern len_buffer
 
 VIDEO_MEM equ 0xB8000        ; Начало видеопамяти
 ROW_SIZE equ 160             ; Байт в одной строке (80 символов * 2 байта)
 
 section .data
     msg_empty db 0
+    pos_history db 128
+    redraw_flag db 0
     
 	color db 1         ; Цвет: белый текст на чёрном фоне
 	ctrl_flag db 0
@@ -575,6 +587,7 @@ input:
 .eoi:
     mov al, 0x20
     out 0x20, al
+    
     pop es
     pop ds
     popad
@@ -622,18 +635,91 @@ input:
     jmp .draw_cursor
 
 .up:
+	cmp [ctrl_flag], 1
+	je .up_buf
+	
     cmp edi, VIDEO_MEM + ROW_SIZE
     jl .draw_cursor
     sub edi, ROW_SIZE
     jmp .draw_cursor
 
 .down:
+	cmp [ctrl_flag], 1
+	je .down_buf
+	
     mov eax, edi
     sub eax, VIDEO_MEM
     cmp eax, (ROW_SIZE * 25) - ROW_SIZE
     jge .draw_cursor
     add edi, ROW_SIZE
     jmp .draw_cursor
+
+.up_buf:
+	cmp byte [pos_history], 0
+	je .draw_cursor                 ; было .done — курсор пропадал
+	dec byte [pos_history]
+	jmp .done_buf_ud
+
+.down_buf:
+	cmp byte [pos_history], 128
+	jae .draw_cursor                ; было jge .done
+	inc byte [pos_history]
+	
+	cmp byte [pos_history], 128
+	je .empty_buf                   ; дошли до конца — пустая строка
+	jmp .done_buf_ud
+
+.empty_buf:
+	mov edi, buffer_input
+	xor eax, eax
+	mov ecx, 256 / 4
+	cld
+	rep stosd
+	
+	mov byte [len_buffer], 0
+	mov byte [redraw_flag], 1
+	mov byte [keyboard_input], 0xFF
+	jmp .done
+
+.done_buf_ud:
+	mov esi, buffer_history
+	movzx eax, byte [pos_history]
+	shl eax, 8
+	add esi, eax
+	mov edi, buffer_input
+	mov ecx, 256 / 4
+	rep movsd
+
+	; пересчитать len_buffer
+	call .calc_len
+	; перерисовать строку
+	mov byte [redraw_flag], 1
+	mov byte [keyboard_input], 0xFF
+	jmp .done
+
+.calc_len:
+	push esi
+	push ecx
+	
+	mov esi, buffer_input
+	xor ecx, ecx
+	
+.cl1:
+	lodsb
+	test al, al
+	jz .cl2
+	cmp al, 10
+	je .cl2
+	inc ecx
+	cmp ecx, 255
+	jb .cl1
+	
+.cl2:
+	mov [len_buffer], cl
+	
+	pop ecx
+	pop esi
+	ret
 
 .draw_cursor:
     ; Сохранить новую позицию
@@ -645,8 +731,13 @@ input:
     mov [saved_attr], bl
     
     ; курсор
-    mov byte [edi], 0xF0
-    mov byte [cursor_init], 1
+	mov al, [edi+1]
+	mov ah, al
+	shl al, 4
+	shr ah, 4
+	or al, ah
+	mov [edi+1], al
+	mov byte [cursor_init], 1
     
 .done:
     popad
@@ -657,15 +748,18 @@ scroll_up:
     push ecx
     push esi
     pushf
+    
     cld
     mov esi, VIDEO_MEM + ROW_SIZE
     mov edi, VIDEO_MEM
     mov ecx, (ROW_SIZE * 24) / 4
     rep movsd
+    
     mov edi, VIDEO_MEM + ROW_SIZE * 24
     mov ecx, ROW_SIZE / 4
     mov eax, 0x0720
     rep stosd
+    
     popf
     pop esi
     pop ecx
@@ -997,23 +1091,63 @@ print_dec32:
 	push ebx
 	push ecx
 	push edx
+	
 	mov ebx, 10
 	xor ecx, ecx
 	.split:
 	xor edx, edx
 	div ebx
+	
 	push edx
+	
 	inc ecx
 	test eax, eax
 	jnz .split
-	.out:
+
+.out:
 	pop eax
 	add eax, '0'
 	call print_char
 	loop .out
+	
 	pop edx
 	pop ecx
 	pop ebx
 	pop eax
 	ret
 
+cursor_hide:
+	cmp byte [cursor_init], 0
+	je .h
+	
+	push eax
+	push edi
+	
+	mov edi, [cursor_pos]
+	mov al, [saved_attr]
+	mov [edi+1], al
+	mov byte [cursor_init], 0
+	
+	pop edi
+	pop eax
+
+.h:
+	ret
+
+cursor_show:
+	push eax
+	
+	call cursor_hide
+	mov [cursor_pos], edi
+	mov al, [edi+1]
+	mov [saved_attr], al
+	mov ah, al
+	shl al, 4
+	shr ah, 4
+	or al, ah
+	
+	mov [edi+1], al
+	mov byte [cursor_init], 1
+	
+	pop eax
+	ret
