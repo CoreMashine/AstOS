@@ -25,6 +25,8 @@ VIDEO_MEM equ 0xB8000        ; Начало видеопамяти
 ROW_SIZE equ 160             ; Байт в одной строке (80 символов * 2 байта)
 
 section .data
+    msg_empty db 0
+    
 	color db 1         ; Цвет: белый текст на чёрном фоне
 	ctrl_flag db 0
 	e0_flag db 0
@@ -339,7 +341,7 @@ section .data
 ;msg_backspace db 1,0
 
 ; ====== ТАБЛИЦА УКАЗАТЕЛЕЙ ======
-msg_table dd 0              ; 0 - заглушка
+msg_table dd msg_empty      ; 0 - заглушка
           dd msg_hello      ; 1
           dd msg_help       ; 2
           dd msg_goodbye    ; 3

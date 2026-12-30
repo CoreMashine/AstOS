@@ -1089,12 +1089,11 @@ kernel:
     mov esi, oper_directory_1
     mov edi, go_path_buf
     call normalize_path
-    
-    pop edi
 
     mov esi, go_path_buf
     call find_mount_for_path
     cmp eax, 0xFFFFFFFF
+    
     je .go_no_mount
     
     cmp eax, [active_mount]
@@ -1116,7 +1115,9 @@ kernel:
     call dir_to_adress
     
     test eax, eax
+    
     jz .go_no_mount
+    
     test byte [eax + DIR_ENTRY.attr], 0x10
     jz .go_not_dir
     jmp .go_set_dir
@@ -1131,8 +1132,6 @@ kernel:
     call tafas_chdir
     
 .go_set_dir:
-    push edi
-    
     mov esi, go_path_buf
     mov edi, now_directory
     mov ecx, 64
@@ -1152,14 +1151,17 @@ kernel:
     call tafas_chdir
     
 .go_root_ret:
+	pop edi
     ret
     
 .go_not_dir:
+    pop edi
     mov dword [var_type_out], 8
     call output
     jmp .clear_and_ret
     
 .go_no_mount:
+    pop edi
     mov dword [var_type_out], 83
     call output
     jmp .clear_and_ret
@@ -1211,11 +1213,7 @@ kernel:
 	ret
 
 .rename_tafas:
-	push edi
-	mov esi, oper_directory_1
-	mov edi, oper_directory_2
 	call tafas_rename
-	pop edi
 	ret
     
 .move:
