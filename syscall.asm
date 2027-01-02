@@ -50,7 +50,7 @@ setup_idt:
     pushad
     push es
 
-    ; (master → 0x20..0x27, slave → 0x28..0x2F) 
+    ; (master -> 0x20..0x27, slave -> 0x28..0x2F) 
     mov al, 0x11
     out 0x20, al            ; ICW1 master
     out 0xA0, al            ; ICW1 slave
